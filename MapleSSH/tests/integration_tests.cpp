@@ -163,7 +163,6 @@ int main(int argc, char** argv) {
         session.id = "integration"; session.name = "fixture"; session.host = "127.0.0.1";
         session.port = information.at("ssh_port"); credential.username = information.at("username"); credential.password = information.at("password"); session.timeout_seconds = 5;
         const auto metrics_port = information.value("metrics_port", information.at("dav_port").get<int>());
-        CheckSftp(session, credential, metrics_port, std::filesystem::path(argv[1]).parent_path());
         const auto before = AuthenticationCount(metrics_port);
         CheckSsh(session, credential, false);
         Require(AuthenticationCount(metrics_port) == before, "credentials reached an untrusted host");
@@ -180,6 +179,16 @@ int main(int argc, char** argv) {
         auto invalid = credential; invalid.password = "wrong-password";
         CheckSsh(session, invalid, true, false);
         std::cout << "SSH wrong password rejection PASS\n";
+        auto interactive = session;
+        interactive.port = information.at("ssh_interactive_port");
+        std::cout << "Testing keyboard-interactive password authentication\n";
+        CheckSsh(interactive, credential, true);
+        CheckSsh(interactive, invalid, true, false);
+        auto otp = credential;
+        otp.username = "otp-fixture";
+        CheckSsh(interactive, otp, true, false);
+        CheckSftp(interactive, credential, metrics_port, std::filesystem::path(argv[1]).parent_path());
+        std::cout << "SSH keyboard-interactive password, rejection and SFTP PASS\n";
         credential.auth = AuthMethod::PrivateKey;
         credential.private_key = information.at("private_key");
         CheckSsh(session, credential, true);

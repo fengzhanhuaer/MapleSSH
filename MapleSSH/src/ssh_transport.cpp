@@ -1,9 +1,12 @@
 #include "ssh_transport.hpp"
 #include <openssl/evp.h>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string_view>
 namespace maple::ssh {
 using Clock = std::chrono::steady_clock;
 void Initialize() {
@@ -114,19 +117,90 @@ int Retry(Connection& connection, std::stop_token stop, int timeout, const std::
     }
 }
 
-void Authenticate(Connection& connection, const Credential& credential, int timeout, std::stop_token stop) {
-        int authentication = 0;
-        if (credential.auth == AuthMethod::Password) {
-            authentication = Retry(connection, stop, timeout, [&] {
-                return libssh2_userauth_password_ex(connection.session, credential.username.data(), static_cast<unsigned int>(credential.username.size()),
-                    credential.password.data(), static_cast<unsigned int>(credential.password.size()), nullptr);
-            });
-        } else {
-            authentication = Retry(connection, stop, timeout, [&] {
-                return libssh2_userauth_publickey_frommemory(connection.session, credential.username.data(), credential.username.size(), nullptr, 0,
-                    credential.private_key.data(), credential.private_key.size(), credential.passphrase.c_str());
-            });
+namespace {
+struct PasswordChallenge {
+    const std::string& password;
+    bool answered = false;
+    bool unsupported = false;
+};
+
+void AnswerPasswordChallenge(const char*, int, const char*, int, int count,
+    const LIBSSH2_USERAUTH_KBDINT_PROMPT* prompts, LIBSSH2_USERAUTH_KBDINT_RESPONSE* responses, void** abstract) {
+    auto& challenge = *static_cast<PasswordChallenge*>(*abstract);
+    if (count == 0 || challenge.unsupported) return;
+    if (count == 1 && !prompts[0].echo && !challenge.answered) {
+        std::string_view prompt(reinterpret_cast<const char*>(prompts[0].text), prompts[0].length);
+        const auto first = prompt.find_first_not_of(" \t\r\n");
+        if (first != std::string_view::npos) {
+            prompt = prompt.substr(first, prompt.find_last_not_of(" \t\r\n") - first + 1);
+            if (prompt.ends_with(':')) prompt.remove_suffix(1);
+            if (prompt.size() == 8 && _strnicmp(prompt.data(), "password", 8) == 0) {
+                // libssh2 frees the response using the session's default allocator.
+                auto* reply = static_cast<char*>(std::malloc(challenge.password.size() + 1));
+                if (reply) {
+                    std::memcpy(reply, challenge.password.c_str(), challenge.password.size() + 1);
+                    responses[0].text = reply;
+                    responses[0].length = static_cast<unsigned int>(challenge.password.size());
+                    challenge.answered = true;
+                    return;
+                }
+            }
         }
-        if (authentication) throw std::runtime_error("SSH 认证失败，请检查用户名、密码或私钥格式");
+    }
+    challenge.unsupported = true;
+}
+
+bool OffersKeyboardInteractive(std::string_view methods) {
+    while (!methods.empty()) {
+        const auto separator = methods.find(',');
+        if (methods.substr(0, separator) == "keyboard-interactive") return true;
+        if (separator == std::string_view::npos) break;
+        methods.remove_prefix(separator + 1);
+    }
+    return false;
+}
+}
+
+void Authenticate(Connection& connection, const Credential& credential, int timeout, std::stop_token stop) {
+    auto* session = connection.session;
+    const auto* username = credential.username.c_str();
+    const auto username_size = static_cast<unsigned int>(credential.username.size());
+    if (credential.auth == AuthMethod::Password) {
+        const auto result = Retry(connection, stop, timeout, [&] {
+            return libssh2_userauth_password_ex(session, username, username_size, credential.password.data(),
+                static_cast<unsigned int>(credential.password.size()), nullptr);
+        });
+        if (result == 0) return;
+        if (result == LIBSSH2_ERROR_AUTHENTICATION_FAILED) {
+            const char* methods = nullptr;
+            Retry(connection, stop, timeout, [&] {
+                methods = libssh2_userauth_list(session, username, username_size);
+                return methods ? 0 : libssh2_session_last_errno(session);
+            });
+            if (methods && OffersKeyboardInteractive(methods)) {
+                PasswordChallenge challenge{credential.password};
+                auto** slot = libssh2_session_abstract(session);
+                struct RestoreAbstract {
+                    void** slot;
+                    void* previous;
+                    ~RestoreAbstract() { *slot = previous; }
+                } restore{slot, *slot};
+                *slot = &challenge;
+                const auto interactive = Retry(connection, stop, timeout, [&] {
+                    const auto status = libssh2_userauth_keyboard_interactive_ex(session, username, username_size, AnswerPasswordChallenge);
+                    return challenge.unsupported ? LIBSSH2_ERROR_AUTHENTICATION_FAILED : status;
+                });
+                if (interactive == 0 && challenge.answered) return;
+                if (challenge.unsupported || !challenge.answered)
+                    throw std::runtime_error("SSH 认证失败：服务器的交互认证未提供可用的单一密码提示");
+                throw std::runtime_error("SSH 认证失败：服务器拒绝了交互式密码认证，请检查用户名和密码");
+            }
+        }
+        throw std::runtime_error("SSH 认证失败：服务器未接受密码认证，请检查用户名、密码或服务器认证设置");
+    }
+    if (Retry(connection, stop, timeout, [&] {
+        return libssh2_userauth_publickey_frommemory(session, username, username_size, nullptr, 0,
+            credential.private_key.data(), credential.private_key.size(), credential.passphrase.c_str());
+    })) throw std::runtime_error("SSH 认证失败，请检查用户名或私钥格式");
 }
 }

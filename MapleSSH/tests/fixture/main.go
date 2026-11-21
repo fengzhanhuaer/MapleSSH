@@ -107,6 +107,28 @@ func run() error {
 		},
 	}
 	config.AddHostKey(hostSigner)
+	interactiveConfig := &ssh.ServerConfig{
+		MaxAuthTries: 3,
+		KeyboardInteractiveCallback: func(connection ssh.ConnMetadata, challenge ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+			authentications.Add(1)
+			prompt := "Password: "
+			if connection.User() == "otp-fixture" {
+				prompt = "Verification code: "
+			}
+			answers, err := challenge("", "", []string{prompt}, []bool{false})
+			if err != nil {
+				return nil, err
+			}
+			if connection.User() == "otp-fixture" && len(answers) == 1 && answers[0] != "" {
+				return nil, nil // Detect a client that sends a password to an unrelated prompt.
+			}
+			if connection.User() == "fixture" && len(answers) == 1 && answers[0] == password {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("invalid fixture challenge response")
+		},
+	}
+	interactiveConfig.AddHostKey(hostSigner)
 	files := sftp.InMemHandler()
 	files.FilePut = slowUploads{files.FilePut}
 	if err := files.FileCmd.Filecmd(&sftp.Request{Method: "Mkdir", Filepath: "/目录 'space"}); err != nil {
@@ -117,9 +139,14 @@ func run() error {
 		return err
 	}
 	defer sshListener.Close()
-	go func() {
+	interactiveListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer interactiveListener.Close()
+	serveSSH := func(listener net.Listener, config *ssh.ServerConfig) {
 		for {
-			connection, acceptErr := sshListener.Accept()
+			connection, acceptErr := listener.Accept()
 			if acceptErr != nil {
 				return
 			}
@@ -183,7 +210,9 @@ func run() error {
 				}
 			}()
 		}
-	}()
+	}
+	go serveSSH(sshListener, config)
+	go serveSSH(interactiveListener, interactiveConfig)
 	dav := &webdav.Handler{Prefix: "/dav", FileSystem: webdav.Dir(filepath.Join(*root, "dav")), LockSystem: webdav.NewMemLS()}
 	mux := http.NewServeMux()
 	var davWrites atomic.Int64
@@ -254,6 +283,7 @@ func run() error {
 		"host_public_key": string(ssh.MarshalAuthorizedKey(hostSigner.PublicKey())),
 		"username":        "fixture", "password": password,
 		"ssh_port":              sshListener.Addr().(*net.TCPAddr).Port,
+		"ssh_interactive_port":  interactiveListener.Addr().(*net.TCPAddr).Port,
 		"dav_port":              listener.Addr().(*net.TCPAddr).Port,
 		"private_key":           string(pem.EncodeToMemory(plain)),
 		"encrypted_private_key": string(pem.EncodeToMemory(encrypted)),
