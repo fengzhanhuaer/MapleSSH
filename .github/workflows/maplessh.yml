@@ -1,0 +1,108 @@
+name: MapleSSH build and release
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["maplessh-v*"]
+    paths:
+      - "MapleSSH/**"
+      - ".github/workflows/maplessh.yml"
+  pull_request:
+    paths:
+      - "MapleSSH/**"
+      - ".github/workflows/maplessh.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maplessh-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    name: Build and test Windows x64
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # Use build.ps1 directly: the IDE preset requires VS 2026 and CMake 4.2.
+      CMAKE_GENERATOR: Visual Studio 17 2022
+    steps:
+      - name: Validate release tag
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if ($env:RELEASE_TAG -cnotmatch '^maplessh-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Expected a stable version tag such as maplessh-v1.0.0.'
+          }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: MapleSSH/tests/fixture/go.mod
+          cache-dependency-path: MapleSSH/tests/fixture/go.sum
+      - name: Cache dependency sources
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            MapleSSH/out/downloads
+            MapleSSH/out/deps
+          key: maplessh-sources-v1-${{ runner.os }}-${{ hashFiles('MapleSSH/scripts/prepare-deps.ps1') }}
+      - name: Build, test and check portable executable
+        run: |
+          $candidates = @('C:/Strawberry/perl/bin/perl.exe')
+          $candidates += @(Get-Command perl.exe -All -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+          $perl = $candidates | Select-Object -Unique | Where-Object {
+            (Test-Path -LiteralPath $_) -and ((& $_ -e 'print $^O') -eq 'MSWin32')
+          } | Select-Object -First 1
+          if (!$perl) { throw 'A native Windows Perl is required; Git/Cygwin Perl cannot build OpenSSL.' }
+          ./MapleSSH/scripts/build.ps1 -PerlPath $perl -Jobs 4 -Integration
+      - name: Upload portable executable and checksum
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: MapleSSH-windows-x64-${{ github.sha }}
+          path: |
+            MapleSSH/dist/MapleSSH.exe
+            MapleSSH/dist/MapleSSH.exe.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish Windows x64 release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/maplessh-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: MapleSSH-windows-x64-${{ github.sha }}
+          path: release
+      - name: Verify release checksum
+        working-directory: release
+        shell: bash
+        run: sha256sum --check MapleSSH.exe.sha256
+      - name: Create release with verified executable
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#maplessh-v}"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to replace published files." >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            release/MapleSSH.exe release/MapleSSH.exe.sha256 \
+            --verify-tag --title "MapleSSH $version" --generate-notes --latest=false

@@ -85,6 +85,25 @@ Windows x64 原生 SSH 客户端初版，界面使用 wxWidgets，终端使用 l
 
 构建结束运行 CTest 和 PE 导入检查，输出 dist/MapleSSH.exe 与 SHA-256 文件；只需分发 EXE。帮助菜单可查看内嵌第三方许可证。
 
+### GitHub 自动编译与发布
+
+仓库中的 `.github/workflows/maplessh.yml` 使用 GitHub 托管的 Windows 2022 x64 环境，直接调用 `scripts/build.ps1`，自动准备并校验依赖、静态编译、运行 CTest、检查 PE 导入，并运行隔离的 SSH/SFTP/WebDAV 集成测试。
+
+- **推送或 PR**：修改 `MapleSSH/**` 或该工作流时自动构建。成功后，在 Actions → **MapleSSH build and release** → 对应运行的 Artifacts 下载 `MapleSSH-windows-x64-<提交 SHA>`，包含 `MapleSSH.exe` 和 `MapleSSH.exe.sha256`，保留 14 天。
+- **手动构建**：在同一工作流页面点击 **Run workflow**，选择分支后运行。手动运行只生成构建产物。
+- **正式发布**：推送 `maplessh-v主版本.次版本.修订版本` 标签，例如 `maplessh-v1.0.0`。该标签对应的代码通过全部检查后，自动创建 **MapleSSH 1.0.0** Release，上传 EXE 和校验文件。仅支持不带前导零的三段稳定版本号，不接受预发布后缀。
+
+发布命令示例（先将包含工作流和待发布代码的提交推送到 GitHub；将示例版本号替换为本次版本）：
+
+```powershell
+git tag -a maplessh-v1.0.0 -m "MapleSSH 1.0.0"
+git push origin maplessh-v1.0.0
+```
+
+下载后可用 `(Get-FileHash ./MapleSSH.exe -Algorithm SHA256).Hash` 与校验文件中的 SHA-256 比较。发布只使用本次通过测试的构建产物，并再次验证校验和；同名 Release 已存在时停止，不覆盖已发布附件。若需要重发，请递增版本号。
+
+仓库需启用 GitHub Actions 并允许工作流使用所列 Actions。发布任务通过工作流声明的 `contents: write` 权限使用 GitHub 自动提供的 `GITHUB_TOKEN`，无需另配个人令牌。MapleSSH 与 MapleStore 分别使用 `maplessh-v*` 和 `maplestore-v*` 标签；MapleSSH 发布不修改仓库共用的 Latest 标记。
+
 ### VS Code 直接构建
 
 用 VS Code 打开仓库根目录，安装 CMake Tools 扩展。本仓库已设置相对源码目录和 CMake Presets，无需再手动选择工具包。预设使用 Visual Studio 2026 x64 和 CMake 4.2+，复用 out/build，不影响已运行的 dist/ 程序。

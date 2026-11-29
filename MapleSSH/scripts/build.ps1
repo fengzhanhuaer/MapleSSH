@@ -43,5 +43,6 @@ $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 Copy-Item -LiteralPath $executable -Destination (Join-Path $dist 'MapleSSH.exe') -Force
 $hash = (Get-FileHash -LiteralPath $executable -Algorithm SHA256).Hash.ToLowerInvariant()
-[IO.File]::WriteAllText((Join-Path $dist 'MapleSSH.exe.sha256'), "$hash  MapleSSH.exe" + [Environment]::NewLine)
+# LF keeps the checksum file readable by Linux sha256sum in the release job.
+[IO.File]::WriteAllText((Join-Path $dist 'MapleSSH.exe.sha256'), "$hash  MapleSSH.exe`n")
 Write-Host 'Portable executable:' (Join-Path $dist 'MapleSSH.exe')
