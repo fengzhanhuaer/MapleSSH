@@ -194,6 +194,22 @@ function renderFiles() {
   byId("file-count").textContent = filter ? `${entries.length} 项匹配，共 ${state.entries.length} 项` : `${entries.length} 个项目`;
 }
 
+async function copyDialogField(input,label) {
+  try {
+    await navigator.clipboard.writeText(input.value);
+  } catch {
+    input.focus();
+    input.select();
+    try {
+      if (!document.execCommand("copy")) throw new Error("Copy denied");
+    } catch {
+      toast(`无法自动复制，请手动复制已选中的${label}`,true);
+      return;
+    }
+  }
+  toast(`${label}已复制`);
+}
+
 function openDialog(title,fields,action,options={}) {
   byId("dialog-title").textContent = title;
   byId("dialog-error").textContent = "";
@@ -212,8 +228,19 @@ function openDialog(title,fields,action,options={}) {
     input.autocomplete = input.type === "password" ? "new-password" : "off";
     if (input.type === "password") input.minLength = 12;
     if (field.placeholder) input.placeholder = field.placeholder;
-    label.append(input);
-    byId("dialog-fields").append(label);
+    if (field.copyable) {
+      input.id = `dialog-field-${field.name}`;
+      label.htmlFor = input.id;
+      const row = element("div",undefined,"dialog-copy-row");
+      const copy = element("button",`复制${field.label}`,"secondary");
+      copy.type = "button";
+      copy.addEventListener("click",()=>copyDialogField(input,field.label));
+      row.append(input,copy);
+      byId("dialog-fields").append(label,row);
+    } else {
+      label.append(input);
+      byId("dialog-fields").append(label);
+    }
   }
   dialogAction = action;
   dialogCancel = options.onCancel || null;
@@ -331,7 +358,7 @@ async function loadUsers() {
         const account = state.user;
         const result = await api(`/api/users/${user.username}/password`,"POST");
         if (state.user !== account || !state.user?.admin) return;
-        openDialog(`${user.username} 的密码`,[{name:"password",label:"成员密码",value:result.password,readOnly:true}],async()=>{},{submit:"关闭",description:"仅管理员可查看，请勿分享或截图泄露。"});
+        openDialog(`${user.username} 的密码`,[{name:"username",label:"账号",value:user.username,readOnly:true,copyable:true},{name:"password",label:"密码",value:result.password,readOnly:true,copyable:true}],async()=>{},{submit:"关闭",description:"仅管理员可查看，请勿分享或截图泄露。"});
       }),actionButton("重置密码",()=>openDialog(`重置 ${user.username} 的密码`,[{name:"password",label:"新密码（至少 12 字节）",type:"password"}],async form=>{await api(`/api/users/${user.username}`,"PATCH",{password:form.get("password")});toast("密码已重置，原有会话已失效");})),actionButton(user.readOnly ? "设为读写" : "设为只读",async()=>{await api(`/api/users/${user.username}`,"PATCH",{readOnly:!user.readOnly});await loadUsers();toast("权限已更新");}),actionButton(user.disabled ? "启用" : "停用",async()=>{await api(`/api/users/${user.username}`,"PATCH",{disabled:!user.disabled});await loadUsers();toast(user.disabled ? "账号已启用" : "账号已停用，文件保留");},!user.disabled));
       actions.append(wrapper);
     }
