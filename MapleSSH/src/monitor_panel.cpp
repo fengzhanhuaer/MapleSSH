@@ -7,6 +7,8 @@
 #include <wx/imaglist.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 
 namespace maple {
 namespace {
@@ -378,10 +380,21 @@ SystemMonitorPanel::SystemMonitorPanel(wxWindow* parent, std::string host_addres
     proc_list_ = new wxListCtrl(proc_card, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxLC_REPORT | wxLC_SINGLE_SEL | wxBORDER_NONE);
     proc_list_->SetBackgroundColour(theme::SurfaceBg());
     proc_list_->SetTextColour(theme::TextPrimary());
-    proc_list_->InsertColumn(0, "PID", wxLIST_FORMAT_LEFT, FromDIP(56));
-    proc_list_->InsertColumn(1, "CPU%", wxLIST_FORMAT_RIGHT, FromDIP(58));
-    proc_list_->InsertColumn(2, wxS("内存"), wxLIST_FORMAT_RIGHT, FromDIP(74));
+    proc_list_->InsertColumn(0, "PID", wxLIST_FORMAT_LEFT, FromDIP(58));
+    proc_list_->InsertColumn(1, wxS("CPU% ▼"), wxLIST_FORMAT_RIGHT, FromDIP(64));
+    proc_list_->InsertColumn(2, wxS("内存"), wxLIST_FORMAT_RIGHT, FromDIP(76));
     proc_list_->InsertColumn(3, wxS("进程"), wxLIST_FORMAT_LEFT, FromDIP(135));
+    proc_list_->Bind(wxEVT_LIST_COL_CLICK, [this](wxListEvent& ev) {
+        const int col = ev.GetColumn();
+        if (col < 0 || col > 3) return;
+        if (proc_sort_col_ == col) proc_sort_asc_ = !proc_sort_asc_;
+        else {
+            proc_sort_col_ = col;
+            proc_sort_asc_ = (col == 0 || col == 3); // CPU% & 内存 default descending
+        }
+        UpdateProcessHeaders();
+        RebuildProcessList();
+    });
     proc_sizer->Add(proc_list_, 1, wxEXPAND | wxALL, FromDIP(4));
     proc_card->SetSizer(proc_sizer);
 
@@ -393,11 +406,59 @@ SystemMonitorPanel::SystemMonitorPanel(wxWindow* parent, std::string host_addres
     SetSizer(root);
 }
 
+void SystemMonitorPanel::UpdateProcessHeaders() {
+    const wxString titles[4] = {"PID", "CPU%", wxS("内存"), wxS("进程")};
+    for (int i = 0; i < 4; ++i) {
+        wxListItem item;
+        item.SetMask(wxLIST_MASK_TEXT);
+        wxString label = titles[i];
+        if (i == proc_sort_col_) label += (proc_sort_asc_ ? wxS(" ▲") : wxS(" ▼"));
+        item.SetText(label);
+        proc_list_->SetColumn(i, item);
+    }
+}
+
+void SystemMonitorPanel::RebuildProcessList() {
+    auto sorted = processes_;
+    std::sort(sorted.begin(), sorted.end(), [this](const ProcessInfo& a, const ProcessInfo& b) {
+        int cmp = 0;
+        switch (proc_sort_col_) {
+            case 0: cmp = (a.pid < b.pid) ? -1 : (a.pid > b.pid ? 1 : 0); break;
+            case 1:
+                if (std::abs(a.cpu_percent - b.cpu_percent) > 1e-6) cmp = a.cpu_percent < b.cpu_percent ? -1 : 1;
+                else cmp = (a.rss_bytes < b.rss_bytes) ? -1 : (a.rss_bytes > b.rss_bytes ? 1 : 0);
+                break;
+            case 2:
+                if (a.rss_bytes != b.rss_bytes) cmp = a.rss_bytes < b.rss_bytes ? -1 : 1;
+                else cmp = a.cpu_percent < b.cpu_percent ? -1 : (a.cpu_percent > b.cpu_percent ? 1 : 0);
+                break;
+            case 3: cmp = _stricmp(a.command.c_str(), b.command.c_str()); break;
+            default: break;
+        }
+        if (cmp == 0) cmp = (a.pid < b.pid) ? -1 : (a.pid > b.pid ? 1 : 0);
+        return proc_sort_asc_ ? (cmp < 0) : (cmp > 0);
+    });
+
+    proc_list_->Freeze();
+    proc_list_->DeleteAllItems();
+    for (std::size_t i = 0; i < sorted.size(); ++i) {
+        const auto& p = sorted[i];
+        const auto row = proc_list_->InsertItem(static_cast<long>(i), wxString::Format("%d", p.pid));
+        if (i % 2 == 1) proc_list_->SetItemBackgroundColour(row, theme::SurfaceAltBg());
+        proc_list_->SetItem(row, 1, wxString::Format("%.1f", p.cpu_percent));
+        proc_list_->SetItem(row, 2, wxString::FromUTF8(FormatHumanBytes(p.rss_bytes)));
+        proc_list_->SetItem(row, 3, wxString::FromUTF8(p.command));
+    }
+    proc_list_->Thaw();
+}
+
 void SystemMonitorPanel::Poll(bool connected) {
     if (!connected) {
         if (last_connected_) {
             last_connected_ = false;
             client_.reset();
+            processes_.clear();
+            proc_list_->DeleteAllItems();
             last_seq_ = 0;
             summary_->SetLabel(wxS("主机 IP: ") + wxString::FromUTF8(host_address_) + wxS("  ·  SSH 已断开"));
         }
@@ -426,17 +487,8 @@ void SystemMonitorPanel::Poll(bool connected) {
             if (!snap.os_kernel.empty()) info += wxS("  ·  ") + wxString::FromUTF8(snap.os_kernel);
             summary_->SetLabel(info);
 
-            proc_list_->Freeze();
-            proc_list_->DeleteAllItems();
-            for (std::size_t i = 0; i < snap.processes.size(); ++i) {
-                const auto& p = snap.processes[i];
-                const auto row = proc_list_->InsertItem(static_cast<long>(i), wxString::Format("%d", p.pid));
-                if (i % 2 == 1) proc_list_->SetItemBackgroundColour(row, theme::SurfaceAltBg());
-                proc_list_->SetItem(row, 1, wxString::Format("%.1f", p.cpu_percent));
-                proc_list_->SetItem(row, 2, wxString::FromUTF8(FormatHumanBytes(p.rss_bytes)));
-                proc_list_->SetItem(row, 3, wxString::FromUTF8(p.command));
-            }
-            proc_list_->Thaw();
+            processes_ = snap.processes;
+            RebuildProcessList();
         } else if (!snap.error.empty()) {
             summary_->SetLabel(wxS("监控提示：") + wxString::FromUTF8(snap.error));
         }
@@ -487,20 +539,101 @@ DockerMonitorPanel::DockerMonitorPanel(wxWindow* parent,
     list_->SetBackgroundColour(theme::SurfaceBg());
     list_->SetTextColour(theme::TextPrimary());
     list_->AssignImageList(icons, wxIMAGE_LIST_SMALL);
-    list_->InsertColumn(0, wxS("容器名称"), wxLIST_FORMAT_LEFT, FromDIP(165));
+    list_->InsertColumn(0, wxS("容器名称 ▲"), wxLIST_FORMAT_LEFT, FromDIP(165));
     list_->InsertColumn(1, wxS("状态"), wxLIST_FORMAT_LEFT, FromDIP(140));
-    list_->InsertColumn(2, "CPU %", wxLIST_FORMAT_RIGHT, FromDIP(72));
+    list_->InsertColumn(2, "CPU %", wxLIST_FORMAT_RIGHT, FromDIP(74));
     list_->InsertColumn(3, wxS("内存占用 / 限制"), wxLIST_FORMAT_LEFT, FromDIP(155));
-    list_->InsertColumn(4, wxS("内存 %"), wxLIST_FORMAT_RIGHT, FromDIP(68));
+    list_->InsertColumn(4, wxS("内存 %"), wxLIST_FORMAT_RIGHT, FromDIP(70));
     list_->InsertColumn(5, wxS("网络 I/O"), wxLIST_FORMAT_LEFT, FromDIP(135));
     list_->InsertColumn(6, wxS("镜像"), wxLIST_FORMAT_LEFT, FromDIP(175));
     list_->InsertColumn(7, wxS("端口映射"), wxLIST_FORMAT_LEFT, FromDIP(190));
     list_->InsertColumn(8, wxS("容器 ID"), wxLIST_FORMAT_LEFT, FromDIP(105));
+    list_->Bind(wxEVT_LIST_COL_CLICK, [this](wxListEvent& ev) {
+        const int col = ev.GetColumn();
+        if (col < 0 || col > 8) return;
+        if (sort_col_ == col) sort_asc_ = !sort_asc_;
+        else {
+            sort_col_ = col;
+            sort_asc_ = !(col == 2 || col == 3 || col == 4 || col == 5); // resource usage defaults descending
+        }
+        UpdateContainerHeaders();
+        RebuildContainerList();
+    });
     list_->Bind(wxEVT_CONTEXT_MENU, &DockerMonitorPanel::ContextMenu, this);
     root->Add(list_, 1, wxEXPAND);
 
     SetSizer(root);
     refresh_btn_->Disable();
+}
+
+void DockerMonitorPanel::UpdateContainerHeaders() {
+    const wxString titles[9] = {
+        wxS("容器名称"), wxS("状态"), "CPU %", wxS("内存占用 / 限制"),
+        wxS("内存 %"), wxS("网络 I/O"), wxS("镜像"), wxS("端口映射"), wxS("容器 ID")
+    };
+    for (int i = 0; i < 9; ++i) {
+        wxListItem item;
+        item.SetMask(wxLIST_MASK_TEXT);
+        wxString label = titles[i];
+        if (i == sort_col_) label += (sort_asc_ ? wxS(" ▲") : wxS(" ▼"));
+        item.SetText(label);
+        list_->SetColumn(i, item);
+    }
+}
+
+void DockerMonitorPanel::RebuildContainerList() {
+    auto parse_number = [](const std::string& s) -> double {
+        char* end = nullptr;
+        const double v = std::strtod(s.c_str(), &end);
+        if (end == s.c_str()) return -1.0;
+        std::string_view unit(end);
+        while (!unit.empty() && unit.front() == ' ') unit.remove_prefix(1);
+        if (unit.starts_with("KiB") || unit.starts_with("kB") || unit.starts_with("KB")) return v * 1024.0;
+        if (unit.starts_with("MiB") || unit.starts_with("MB")) return v * 1024.0 * 1024.0;
+        if (unit.starts_with("GiB") || unit.starts_with("GB")) return v * 1024.0 * 1024.0 * 1024.0;
+        if (unit.starts_with("TiB") || unit.starts_with("TB")) return v * 1024.0 * 1024.0 * 1024.0 * 1024.0;
+        return v;
+    };
+
+    std::sort(containers_.begin(), containers_.end(), [this, &parse_number](const DockerContainerInfo& a, const DockerContainerInfo& b) {
+        int cmp = 0;
+        auto cmp_num = [&](const std::string& x, const std::string& y) {
+            const double vx = parse_number(x), vy = parse_number(y);
+            return vx < vy ? -1 : (vx > vy ? 1 : 0);
+        };
+        switch (sort_col_) {
+            case 0: cmp = _stricmp(a.name.c_str(), b.name.c_str()); break;
+            case 1: cmp = _stricmp(a.status.c_str(), b.status.c_str()); break;
+            case 2: cmp = cmp_num(a.cpu_percent, b.cpu_percent); break;
+            case 3: cmp = cmp_num(a.mem_usage, b.mem_usage); break;
+            case 4: cmp = cmp_num(a.mem_percent, b.mem_percent); break;
+            case 5: cmp = cmp_num(a.net_io, b.net_io); break;
+            case 6: cmp = _stricmp(a.image.c_str(), b.image.c_str()); break;
+            case 7: cmp = _stricmp(a.ports.c_str(), b.ports.c_str()); break;
+            case 8: cmp = _stricmp(a.id.c_str(), b.id.c_str()); break;
+            default: break;
+        }
+        if (cmp == 0) cmp = _stricmp(a.name.c_str(), b.name.c_str());
+        return sort_asc_ ? (cmp < 0) : (cmp > 0);
+    });
+
+    list_->Freeze();
+    list_->DeleteAllItems();
+    for (std::size_t i = 0; i < containers_.size(); ++i) {
+        const auto& c = containers_[i];
+        const int img = c.state == "running" ? 0 : (c.state == "exited" || c.state == "created" || c.state == "dead") ? 1 : 2;
+        const auto row = list_->InsertItem(static_cast<long>(i), wxString::FromUTF8(c.name), img);
+        if (i % 2 == 1) list_->SetItemBackgroundColour(row, theme::SurfaceAltBg());
+        list_->SetItem(row, 1, wxString::FromUTF8(c.status));
+        list_->SetItem(row, 2, wxString::FromUTF8(c.cpu_percent));
+        list_->SetItem(row, 3, wxString::FromUTF8(c.mem_usage));
+        list_->SetItem(row, 4, wxString::FromUTF8(c.mem_percent));
+        list_->SetItem(row, 5, wxString::FromUTF8(c.net_io));
+        list_->SetItem(row, 6, wxString::FromUTF8(c.image));
+        list_->SetItem(row, 7, wxString::FromUTF8(c.ports));
+        list_->SetItem(row, 8, wxString::FromUTF8(c.id));
+    }
+    list_->Thaw();
 }
 
 const DockerContainerInfo* DockerMonitorPanel::SelectedContainer() const {
@@ -621,26 +754,10 @@ void DockerMonitorPanel::Poll(bool connected, bool tab_selected) {
         }
         const std::size_t stopped_cnt = containers_.size() - running_cnt;
         status_->SetForegroundColour(theme::TextPrimary());
-        status_->SetLabel(wxString::Format(wxS("Docker 运行正常  ·  运行中: %zu  ·  已停止/其他: %zu  ·  共 %zu 个容器（右键容器可执行日志/进入终端等操作）"),
+        status_->SetLabel(wxString::Format(wxS("Docker 运行正常  ·  运行中: %zu  ·  已停止/其他: %zu  ·  共 %zu 个容器（点击表头可排序，右键容器可执行日志/进入终端等操作）"),
             running_cnt, stopped_cnt, containers_.size()));
 
-        list_->Freeze();
-        list_->DeleteAllItems();
-        for (std::size_t i = 0; i < containers_.size(); ++i) {
-            const auto& c = containers_[i];
-            const int img = c.state == "running" ? 0 : (c.state == "exited" || c.state == "created" || c.state == "dead") ? 1 : 2;
-            const auto row = list_->InsertItem(static_cast<long>(i), wxString::FromUTF8(c.name), img);
-            if (i % 2 == 1) list_->SetItemBackgroundColour(row, theme::SurfaceAltBg());
-            list_->SetItem(row, 1, wxString::FromUTF8(c.status));
-            list_->SetItem(row, 2, wxString::FromUTF8(c.cpu_percent));
-            list_->SetItem(row, 3, wxString::FromUTF8(c.mem_usage));
-            list_->SetItem(row, 4, wxString::FromUTF8(c.mem_percent));
-            list_->SetItem(row, 5, wxString::FromUTF8(c.net_io));
-            list_->SetItem(row, 6, wxString::FromUTF8(c.image));
-            list_->SetItem(row, 7, wxString::FromUTF8(c.ports));
-            list_->SetItem(row, 8, wxString::FromUTF8(c.id));
-        }
-        list_->Thaw();
+        RebuildContainerList();
     } catch (const std::exception& e) {
         status_->SetForegroundColour(theme::AccentRed());
         status_->SetLabel(wxString::FromUTF8(e.what()));

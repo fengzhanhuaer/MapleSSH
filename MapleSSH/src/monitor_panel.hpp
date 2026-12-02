@@ -18,6 +18,9 @@ public:
         std::function<std::shared_ptr<MonitorClient>()> monitor_getter);
     void Poll(bool connected);
 private:
+    void RebuildProcessList();
+    void UpdateProcessHeaders();
+
     std::string host_address_;
     std::function<std::shared_ptr<MonitorClient>()> monitor_getter_;
     std::shared_ptr<MonitorClient> client_;
@@ -27,6 +30,9 @@ private:
     TelemetryCanvas* telemetry_ = nullptr;
     FilesystemCanvas* filesystems_ = nullptr;
     wxListCtrl* proc_list_ = nullptr;
+    std::vector<ProcessInfo> processes_;
+    int proc_sort_col_ = 1;
+    bool proc_sort_asc_ = false;
     std::uint64_t last_seq_ = 0;
     std::string last_error_;
     bool last_connected_ = false;
@@ -40,6 +46,8 @@ public:
     void Poll(bool connected, bool tab_selected);
 private:
     void ContextMenu(wxContextMenuEvent& event);
+    void RebuildContainerList();
+    void UpdateContainerHeaders();
     const DockerContainerInfo* SelectedContainer() const;
 
     std::function<std::shared_ptr<MonitorClient>()> monitor_getter_;
@@ -49,6 +57,8 @@ private:
     wxButton* refresh_btn_ = nullptr;
     wxListCtrl* list_ = nullptr;
     std::vector<DockerContainerInfo> containers_;
+    int sort_col_ = 0;
+    bool sort_asc_ = true;
     std::uint64_t last_seq_ = 0;
     DockerState last_state_ = DockerState::Unknown;
     bool last_connected_ = false;

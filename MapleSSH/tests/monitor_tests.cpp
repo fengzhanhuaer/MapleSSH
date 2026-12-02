@@ -47,6 +47,9 @@ tmpfs              2097152        0   2097152       0% /dev/shm
   PID %CPU   RSS COMMAND
  1024 12.5 102400 nginx
  2048  3.2  51200 postgres
+  PID %CPU   RSS COMMAND
+ 1024 12.5 102400 nginx
+ 3072  0.0 524288 mysqld
 ===DOCKER===
 a1b2c3d4e5f67890	web-gateway	nginx:1.27-alpine	running	Up 5 days	0.0.0.0:443->443/tcp
 f0e1d2c3b4a59876	redis-cache	redis:7-alpine	exited	Exited (0) 3 hours ago	
@@ -63,7 +66,7 @@ a1b2c3d4e5f67890	2.35%	48.5MiB / 4GiB	1.18%	120MB / 85MB
         Require(acc.snapshot.primary_interface == "ens17", "ens17 selected, lo/docker0 ignored");
         Require(acc.snapshot.mounts.size() == 2, "tmpfs filtered, / and /data kept");
         Require(acc.snapshot.mounts[0].mount_point == "/", "root mount sorted first");
-        Require(acc.snapshot.processes.size() == 2 && acc.snapshot.processes[0].command == "nginx", "processes parsed");
+        Require(acc.snapshot.processes.size() == 3 && acc.snapshot.processes[0].command == "nginx", "processes parsed and deduplicated across CPU+RSS lists");
         Require(acc.snapshot.docker_state == DockerState::Available && acc.snapshot.containers.size() == 2, "docker containers parsed");
         Require(acc.snapshot.containers[0].cpu_percent == "2.35%", "docker stats merged by container ID");
 

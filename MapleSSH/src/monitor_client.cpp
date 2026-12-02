@@ -135,7 +135,7 @@ std::string BuildMonitorProbeScript(bool include_docker) {
         "echo '===MEM==='; cat /proc/meminfo 2>/dev/null;"
         "echo '===NET==='; cat /proc/net/dev 2>/dev/null;"
         "echo '===DF==='; (df -P -k -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null || df -P -k 2>/dev/null);"
-        "echo '===PS==='; (ps -eo pid,pcpu,rss,comm --sort=-pcpu 2>/dev/null | head -n 12 || ps -eo pid,pcpu,rss,comm 2>/dev/null | head -n 12);";
+        "echo '===PS==='; (ps -eo pid,pcpu,rss,comm --sort=-pcpu 2>/dev/null | head -n 26; ps -eo pid,pcpu,rss,comm --sort=-rss 2>/dev/null | head -n 26) || ps -eo pid,pcpu,rss,comm 2>/dev/null | head -n 40;";
     if (include_docker) {
         script +=
             "echo '===DOCKER===';"
@@ -311,6 +311,7 @@ void ParseMonitorOutput(std::string_view raw_output, double elapsed_seconds, boo
 
     if (const auto it = sections.find("PS"); it != sections.end()) {
         std::vector<ProcessInfo> procs;
+        std::map<int, std::size_t> seen_pids;
         for (const auto raw : it->second) {
             const auto line = Trim(raw);
             if (line.empty() || line.starts_with("PID")) continue;
@@ -322,7 +323,13 @@ void ParseMonitorOutput(std::string_view raw_output, double elapsed_seconds, boo
             std::getline(ss, cmd);
             p.command = std::string(Trim(cmd));
             p.rss_bytes = rss_kb * 1024ULL;
-            if (!p.command.empty()) procs.push_back(std::move(p));
+            if (p.command.empty()) continue;
+            if (const auto existing = seen_pids.find(p.pid); existing != seen_pids.end()) {
+                procs[existing->second] = std::move(p);
+            } else {
+                seen_pids[p.pid] = procs.size();
+                procs.push_back(std::move(p));
+            }
         }
         snap.processes = std::move(procs);
     }
