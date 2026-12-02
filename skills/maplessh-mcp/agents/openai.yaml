@@ -1,0 +1,6 @@
+interface:
+  display_name: "MapleSSH MCP"
+  short_description: "Saved SSH sessions, commands, SFTP browsing and file transfers"
+  default_prompt: "Use $maplessh-mcp to connect to a saved SSH session, perform the requested command or approved file transfer, and verify its actual result."
+policy:
+  allow_implicit_invocation: true
