@@ -1,9 +1,12 @@
 #include "dialogs.hpp"
 #include "crypto.hpp"
+#include "monitor_client.hpp"
 #include "storage.hpp"
+#include "ui_theme.hpp"
 #include "webdav.hpp"
 #include <wx/filedlg.h>
 #include <wx/choice.h>
+#include <wx/utils.h>
 
 namespace maple {
 namespace {
@@ -262,4 +265,274 @@ void WebDavDialog::CancelTest() {
     closing_ = true; test_client_->Cancel();
     test_status_->SetLabel(wxS("正在取消测试，请稍候…"));
 }
+
+UpdateDialog::UpdateDialog(wxWindow* parent)
+    : wxDialog(parent, wxID_ANY, wxS("检查 GitHub 更新"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+      timer_(this) {
+    SetBackgroundColour(theme::SurfaceBg());
+    auto* root = new wxBoxSizer(wxVERTICAL);
+
+    auto* header = new wxStaticText(this, wxID_ANY,
+        wxString::Format(wxS("当前版本：v%s    ·    发布源：github.com/%s"),
+            wxString::FromUTF8(AppVersion()), wxString::FromUTF8(GitHubRepository())));
+    header->SetForegroundColour(theme::TextSecondary());
+    root->Add(header, 0, wxLEFT | wxRIGHT | wxTOP, FromDIP(16));
+
+    status_label_ = new wxStaticText(this, wxID_ANY, wxS("正在连接 GitHub 检查最新版本…"));
+    status_label_->SetFont(wxFont(wxFontInfo(10).FaceName("Microsoft YaHei UI").Bold()));
+    status_label_->SetForegroundColour(theme::AccentBlue());
+    root->Add(status_label_, 0, wxEXPAND | wxALL, FromDIP(16));
+
+    notes_box_ = new wxTextCtrl(this, wxID_ANY, wxS("正在读取版本发布说明…"), wxDefaultPosition, FromDIP(wxSize(560, 200)),
+        wxTE_MULTILINE | wxTE_READONLY | wxTE_RICH2);
+    notes_box_->SetBackgroundColour(theme::SurfaceAltBg());
+    root->Add(notes_box_, 1, wxEXPAND | wxLEFT | wxRIGHT, FromDIP(16));
+
+    gauge_ = new wxGauge(this, wxID_ANY, 100, wxDefaultPosition, FromDIP(wxSize(-1, 18)));
+    root->Add(gauge_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(14));
+
+    progress_label_ = new wxStaticText(this, wxID_ANY, wxS("升级过程将自动核验官方 SHA-256 校验文件与 Windows x64 PE 签名，保留本机 config/ 配置。"));
+    progress_label_->SetForegroundColour(theme::TextSecondary());
+    root->Add(progress_label_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+
+    auto* btn_row = new wxBoxSizer(wxHORIZONTAL);
+    check_btn_ = new wxButton(this, wxID_ANY, wxS("重新检查"));
+    browser_btn_ = new wxButton(this, wxID_ANY, wxS("打开 GitHub Release 页面"));
+    upgrade_btn_ = new wxButton(this, wxID_ANY, wxS("立即下载并原位升级"));
+    cancel_btn_ = new wxButton(this, wxID_CANCEL, wxS("关闭"));
+
+    btn_row->Add(check_btn_, 0, wxRIGHT, FromDIP(8));
+    btn_row->Add(browser_btn_, 0, wxRIGHT, FromDIP(8));
+    btn_row->AddStretchSpacer();
+    btn_row->Add(upgrade_btn_, 0, wxRIGHT, FromDIP(8));
+    btn_row->Add(cancel_btn_, 0);
+    root->Add(btn_row, 0, wxEXPAND | wxALL, FromDIP(16));
+
+    SetSizerAndFit(root);
+    SetMinSize(FromDIP(wxSize(620, 420)));
+    CentreOnParent();
+
+    upgrade_btn_->Disable();
+    check_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { StartCheck(); });
+    upgrade_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { StartDownload(); });
+    browser_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        const std::string url = !release_.html_url.empty() && IsTrustedGitHubUrl(release_.html_url)
+            ? release_.html_url
+            : ("https://github.com/" + GitHubRepository() + "/releases");
+        wxLaunchDefaultBrowser(wxString::FromUTF8(url));
+    });
+    cancel_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { RequestClose(); });
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& ev) {
+        if (mode_ != Mode::Idle && ev.CanVeto()) {
+            RequestClose();
+            ev.Veto();
+        } else {
+            ev.Skip();
+        }
+    });
+    Bind(wxEVT_TIMER, &UpdateDialog::OnTimer, this, timer_.GetId());
+
+    StartCheck();
+}
+
+UpdateDialog::~UpdateDialog() {
+    timer_.Stop();
+    if (worker_.joinable()) {
+        worker_.request_stop();
+        worker_.join();
+    }
+}
+
+void UpdateDialog::StartCheck() {
+    if (mode_ != Mode::Idle) return;
+    if (worker_.joinable()) worker_.join();
+    {
+        const std::lock_guard lock(mutex_);
+        mode_ = Mode::Checking;
+        task_done_ = false;
+        task_error_.clear();
+        stage_text_ = "正在查询 GitHub Releases…";
+        downloaded_bytes_ = 0;
+        total_bytes_ = 0;
+    }
+    check_btn_->Disable();
+    upgrade_btn_->Disable();
+    cancel_btn_->SetLabel(wxS("取消"));
+    gauge_->Pulse();
+    status_label_->SetForegroundColour(theme::AccentBlue());
+    status_label_->SetLabel(wxS("正在连接 GitHub 检查最新版本…"));
+    progress_label_->SetLabel(wxS("正在查询仓库最新稳定版标签（maplessh-v*）…"));
+
+    worker_ = std::jthread([this](std::stop_token stop) {
+        try {
+            auto info = CheckGitHubUpdate(stop, AppVersion());
+            const std::lock_guard lock(mutex_);
+            release_ = std::move(info);
+        } catch (const std::exception& e) {
+            const std::lock_guard lock(mutex_);
+            task_error_ = e.what();
+        }
+        const std::lock_guard lock(mutex_);
+        task_done_ = true;
+    });
+    timer_.Start(60);
+}
+
+void UpdateDialog::StartDownload() {
+    if (mode_ != Mode::Idle || !release_.found || !release_.update_available) return;
+    if (worker_.joinable()) worker_.join();
+    const auto exe_path = ExecutablePath();
+    const auto info = release_;
+    {
+        const std::lock_guard lock(mutex_);
+        mode_ = Mode::Downloading;
+        task_done_ = false;
+        task_error_.clear();
+        staged_path_.clear();
+        downloaded_bytes_ = 0;
+        total_bytes_ = info.exe_size;
+        stage_text_ = "准备下载更新…";
+    }
+    check_btn_->Disable();
+    upgrade_btn_->Disable();
+    cancel_btn_->SetLabel(wxS("取消下载"));
+    gauge_->SetValue(0);
+    status_label_->SetForegroundColour(theme::AccentBlue());
+    status_label_->SetLabel(wxString::Format(wxS("正在下载 MapleSSH v%s 并校验完整性…"), wxString::FromUTF8(info.latest_version)));
+
+    worker_ = std::jthread([this, info, exe_path](std::stop_token stop) {
+        try {
+            auto staged = DownloadVerifiedUpdate(info, exe_path, stop,
+                [this](std::uint64_t done, std::uint64_t total, std::string_view stage) {
+                    const std::lock_guard lock(mutex_);
+                    downloaded_bytes_ = done;
+                    total_bytes_ = total;
+                    stage_text_ = std::string(stage);
+                });
+            ReplaceExecutableAtomically(exe_path, staged);
+            const std::lock_guard lock(mutex_);
+            staged_path_ = std::move(staged);
+        } catch (const std::exception& e) {
+            const std::lock_guard lock(mutex_);
+            task_error_ = e.what();
+        }
+        const std::lock_guard lock(mutex_);
+        task_done_ = true;
+    });
+    timer_.Start(60);
+}
+
+void UpdateDialog::OnTimer(wxTimerEvent&) {
+    bool done = false;
+    Mode finished_mode = Mode::Idle;
+    std::string err;
+    std::string stage;
+    std::uint64_t dl = 0, tot = 0;
+    {
+        const std::lock_guard lock(mutex_);
+        done = task_done_;
+        finished_mode = mode_;
+        err = task_error_;
+        stage = stage_text_;
+        dl = downloaded_bytes_;
+        tot = total_bytes_;
+        if (done) mode_ = Mode::Idle;
+    }
+
+    if (!done) {
+        if (finished_mode == Mode::Checking) {
+            gauge_->Pulse();
+        } else if (finished_mode == Mode::Downloading) {
+            if (tot > 0) {
+                gauge_->SetValue(static_cast<int>(std::clamp(100.0 * static_cast<double>(dl) / static_cast<double>(tot), 0.0, 100.0)));
+                progress_label_->SetLabel(wxString::FromUTF8(stage) + wxString::Format("  (%s / %s)",
+                    wxString::FromUTF8(FormatHumanBytes(dl)),
+                    wxString::FromUTF8(FormatHumanBytes(tot))));
+            } else {
+                gauge_->Pulse();
+                progress_label_->SetLabel(wxString::FromUTF8(stage) + wxString::Format("  (%s)",
+                    wxString::FromUTF8(FormatHumanBytes(dl))));
+            }
+        }
+        return;
+    }
+
+    timer_.Stop();
+    if (worker_.joinable()) worker_.join();
+
+    if (closing_) {
+        EndModal(wxID_CANCEL);
+        return;
+    }
+
+    check_btn_->Enable();
+    cancel_btn_->SetLabel(wxS("关闭"));
+
+    if (!err.empty()) {
+        gauge_->SetValue(0);
+        status_label_->SetForegroundColour(theme::AccentRed());
+        status_label_->SetLabel(wxS("检查或升级未完成"));
+        progress_label_->SetLabel(wxString::FromUTF8(err));
+        upgrade_btn_->Enable(release_.found && release_.update_available);
+        Layout();
+        return;
+    }
+
+    if (finished_mode == Mode::Checking) {
+        gauge_->SetValue(0);
+        if (!release_.found) {
+            status_label_->SetForegroundColour(theme::TextPrimary());
+            status_label_->SetLabel(wxString::Format(wxS("GitHub 仓库暂无已发布的正式版 Release（当前 v%s）"), wxString::FromUTF8(AppVersion())));
+            notes_box_->SetValue(wxS("尚未在 GitHub Releases 中检测到带有 MapleSSH.exe 与 MapleSSH.exe.sha256 附件的稳定版本标签（maplessh-v*）。\n推送代码到 main 分支或推送 maplessh-v* 标签后，GitHub Actions 会自动构建并发布。"));
+            progress_label_->SetLabel(wxS("就绪"));
+            upgrade_btn_->Disable();
+        } else if (!release_.update_available) {
+            status_label_->SetForegroundColour(theme::AccentGreen());
+            status_label_->SetLabel(wxString::Format(wxS("当前已是最新版本（v%s）"), wxString::FromUTF8(AppVersion())));
+            wxString details = wxString::Format(wxS("最新发布版本：%s (%s)\n发布时间：%s\n\n%s"),
+                wxString::FromUTF8(release_.title.empty() ? ("MapleSSH " + release_.latest_version) : release_.title),
+                wxString::FromUTF8(release_.tag_name),
+                wxString::FromUTF8(release_.published_at.empty() ? "-" : release_.published_at),
+                wxString::FromUTF8(release_.notes.empty() ? "（无详细更新说明）" : release_.notes));
+            notes_box_->SetValue(details);
+            progress_label_->SetLabel(wxS("无需升级"));
+            upgrade_btn_->Disable();
+        } else {
+            status_label_->SetForegroundColour(theme::AccentBlue());
+            status_label_->SetLabel(wxString::Format(wxS("发现新版本：v%s（当前 v%s，大小 %s）"),
+                wxString::FromUTF8(release_.latest_version),
+                wxString::FromUTF8(AppVersion()),
+                wxString::FromUTF8(FormatHumanBytes(release_.exe_size))));
+            wxString details = wxString::Format(wxS("版本：%s (%s)\n发布时间：%s\n\n%s"),
+                wxString::FromUTF8(release_.title.empty() ? ("MapleSSH " + release_.latest_version) : release_.title),
+                wxString::FromUTF8(release_.tag_name),
+                wxString::FromUTF8(release_.published_at.empty() ? "-" : release_.published_at),
+                wxString::FromUTF8(release_.notes.empty() ? "（无详细更新说明）" : release_.notes));
+            notes_box_->SetValue(details);
+            progress_label_->SetLabel(wxS("点击“立即下载并原位升级”将自动校验 SHA-256、替换当前 EXE 并重启。"));
+            upgrade_btn_->Enable();
+            upgrade_btn_->SetFocus();
+        }
+        Layout();
+    } else if (finished_mode == Mode::Downloading) {
+        gauge_->SetValue(100);
+        upgraded_ = true;
+        status_label_->SetForegroundColour(theme::AccentGreen());
+        status_label_->SetLabel(wxString::Format(wxS("已成功升级至 v%s，校验通过！"), wxString::FromUTF8(release_.latest_version)));
+        progress_label_->SetLabel(wxS("正在准备重启新版本程序…"));
+        EndModal(wxID_OK);
+    }
+}
+
+void UpdateDialog::RequestClose() {
+    if (mode_ == Mode::Idle) {
+        EndModal(wxID_CANCEL);
+        return;
+    }
+    closing_ = true;
+    worker_.request_stop();
+    cancel_btn_->Disable();
+    progress_label_->SetLabel(wxS("正在取消网络操作，请稍候…"));
+}
+
 }

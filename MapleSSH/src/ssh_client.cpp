@@ -1,6 +1,7 @@
 #include "ssh_client.hpp"
 #include "ssh_transport.hpp"
 #include "sftp_client.hpp"
+#include "monitor_client.hpp"
 #include <array>
 #include <algorithm>
 #include <chrono>
@@ -20,18 +21,30 @@ void SshClient::Stop() {
     connected_ = false;
     if (worker_.joinable()) { worker_.request_stop(); condition_.notify_all(); worker_.join(); }
     StopFiles();
-    { const std::lock_guard lock(mutex_); files_.reset(); pinned_key_.clear(); }
+    StopMonitor();
+    { const std::lock_guard lock(mutex_); files_.reset(); monitor_.reset(); pinned_key_.clear(); }
 }
 void SshClient::StopFiles() {
     std::shared_ptr<SftpClient> files;
     { const std::lock_guard lock(mutex_); files = files_; }
     if (files) files->Stop();
 }
+void SshClient::StopMonitor() {
+    std::shared_ptr<MonitorClient> monitor;
+    { const std::lock_guard lock(mutex_); monitor = monitor_; }
+    if (monitor) monitor->Stop();
+}
 std::shared_ptr<SftpClient> SshClient::Files() {
     const std::lock_guard lock(mutex_);
     if (!connected_ || pinned_key_.empty()) throw std::runtime_error("请先连接 SSH 并完成主机身份验证");
     if (!files_) files_ = std::make_shared<SftpClient>(session_, credential_, pinned_key_);
     return files_;
+}
+std::shared_ptr<MonitorClient> SshClient::Monitor() {
+    const std::lock_guard lock(mutex_);
+    if (!connected_ || pinned_key_.empty()) throw std::runtime_error("请先连接 SSH 并完成主机身份验证");
+    if (!monitor_) monitor_ = std::make_shared<MonitorClient>(session_, credential_, pinned_key_);
+    return monitor_;
 }
 bool SshClient::Send(std::string text) {
     const std::lock_guard lock(mutex_);
@@ -170,5 +183,6 @@ void SshClient::Run(std::stop_token stop) {
         Post({SshEventKind::State, stop.stop_requested() ? "已断开" : error.what()});
     }
     StopFiles();
+    StopMonitor();
 }
 }

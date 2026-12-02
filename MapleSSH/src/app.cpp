@@ -1,4 +1,5 @@
 #include "main_frame.hpp"
+#include "updater.hpp"
 #include <windows.h>
 #include <filesystem>
 
@@ -11,14 +12,19 @@ private:
     HANDLE lock_ = INVALID_HANDLE_VALUE;
     std::unique_ptr<wxTimer> smoke_timer_;
     std::filesystem::path smoke_directory_;
+    std::filesystem::path relaunch_executable_;
 };
 
 bool Application::OnInit() {
+    wxInitAllImageHandlers();
     SetAppName("MapleSSH");
     SetVendorName("MapleSSH");
     try {
         const bool smoke = argc == 2 && wxString(argv[1]) == "--smoke-test";
         if (argc > 1 && !smoke) throw std::runtime_error("不支持的启动参数");
+        if (!smoke) {
+            CleanupOldExecutables(ExecutablePath());
+        }
         const auto directory = smoke ? std::filesystem::temp_directory_path() / ("maplessh-smoke-" + RandomId()) : ExecutableDirectory() / "config";
         if (smoke) smoke_directory_ = directory;
         Storage storage(directory);
@@ -28,7 +34,9 @@ bool Application::OnInit() {
         Vault vault;
         if (storage.Exists()) vault = storage.Load();
         else storage.Save(vault);
-        auto* frame = new MainFrame(std::move(storage), std::move(vault));
+        auto* frame = new MainFrame(std::move(storage), std::move(vault), [this](std::filesystem::path exe) {
+            relaunch_executable_ = std::move(exe);
+        });
         SetTopWindow(frame); frame->Show();
         if (smoke) {
             smoke_timer_ = std::make_unique<wxTimer>(this);
@@ -41,13 +49,30 @@ bool Application::OnInit() {
         return false;
     }
 }
+
 int Application::OnExit() {
-    if (lock_ != INVALID_HANDLE_VALUE) { CloseHandle(lock_); lock_ = INVALID_HANDLE_VALUE; }
+    if (lock_ != INVALID_HANDLE_VALUE) {
+        CloseHandle(lock_);
+        lock_ = INVALID_HANDLE_VALUE;
+    }
     if (!smoke_directory_.empty()) {
         const auto parent = std::filesystem::weakly_canonical(smoke_directory_.parent_path());
         const auto temporary = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
         if (parent == temporary && smoke_directory_.filename().wstring().starts_with(L"maplessh-smoke-")) {
-            std::error_code ignored; std::filesystem::remove_all(smoke_directory_, ignored);
+            std::error_code ignored;
+            std::filesystem::remove_all(smoke_directory_, ignored);
+        }
+    }
+    if (!relaunch_executable_.empty() && std::filesystem::exists(relaunch_executable_)) {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        std::wstring cmd = L"\"" + relaunch_executable_.wstring() + L"\"";
+        const auto cwd = relaunch_executable_.parent_path().wstring();
+        if (CreateProcessW(relaunch_executable_.c_str(), cmd.data(), nullptr, nullptr, FALSE,
+                0, nullptr, cwd.empty() ? nullptr : cwd.c_str(), &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
         }
     }
     return wxApp::OnExit();

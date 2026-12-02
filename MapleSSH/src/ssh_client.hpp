@@ -10,6 +10,7 @@
 #include <vector>
 namespace maple {
 class SftpClient;
+class MonitorClient;
 enum class SshEventKind { Output, State, HostKey };
 struct SshEvent {
     SshEventKind kind;
@@ -26,6 +27,7 @@ public:
     bool Send(std::string text);
     std::string OutputSnapshot(std::size_t max_bytes = 64 * 1024) const;
     std::shared_ptr<SftpClient> Files();
+    std::shared_ptr<MonitorClient> Monitor();
     void Resize(int rows, int columns);
     std::vector<SshEvent> Drain();
     void ConfirmHost(bool accepted);
@@ -34,6 +36,7 @@ private:
     void Run(std::stop_token stop);
     void Post(SshEvent event);
     void StopFiles();
+    void StopMonitor();
     Session session_;
     Credential credential_;
     std::jthread worker_;
@@ -50,5 +53,6 @@ private:
     std::atomic<bool> connected_{false};
     std::string pinned_key_;
     std::shared_ptr<SftpClient> files_;
+    std::shared_ptr<MonitorClient> monitor_;
 };
 }

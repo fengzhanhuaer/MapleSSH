@@ -1,7 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
 cmake_policy(SET CMP0091 NEW)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-project(MapleSSH VERSION 0.1.0 LANGUAGES C CXX RC)
+set(MAPLE_VERSION "0.2.0" CACHE STRING "MapleSSH release version (major.minor.patch)")
+if(NOT MAPLE_VERSION MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
+    message(FATAL_ERROR "MAPLE_VERSION must be a stable X.Y.Z version, got: ${MAPLE_VERSION}")
+endif()
+project(MapleSSH VERSION ${MAPLE_VERSION} LANGUAGES C CXX RC)
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "MapleSSH requires Windows x64")
 endif()
@@ -32,20 +36,49 @@ set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
 add_subdirectory("${MAPLE_DOWNLOADS}/libssh2-1.11.1" "${CMAKE_BINARY_DIR}/libssh2" EXCLUDE_FROM_ALL)
-add_library(maplessh_core STATIC src/model.cpp src/crypto.cpp src/storage.cpp src/host_keys.cpp src/webdav.cpp src/backup_labels.cpp src/command_input.cpp src/file_paths.cpp)
+add_library(maplessh_core STATIC
+    src/model.cpp
+    src/crypto.cpp
+    src/storage.cpp
+    src/host_keys.cpp
+    src/webdav.cpp
+    src/updater.cpp
+    src/backup_labels.cpp
+    src/command_input.cpp
+    src/file_paths.cpp)
 target_include_directories(maplessh_core PUBLIC src "${MAPLE_DOWNLOADS}/include")
+target_compile_definitions(maplessh_core PUBLIC
+    MAPLE_APP_VERSION="${PROJECT_VERSION}"
+    MAPLE_GITHUB_REPO="fengzhanhuaer/MapleSSH")
 target_link_libraries(maplessh_core PUBLIC OpenSSL::Crypto winhttp ws2_32 crypt32 xmllite shlwapi ole32)
 target_compile_options(maplessh_core PRIVATE /W4)
-add_library(maplessh_files STATIC src/ssh_transport.cpp src/sftp_client.cpp)
+add_library(maplessh_files STATIC
+    src/ssh_transport.cpp
+    src/sftp_client.cpp
+    src/monitor_client.cpp)
 target_link_libraries(maplessh_files PUBLIC maplessh_core libssh2_static)
 target_compile_options(maplessh_files PRIVATE /W4)
 add_library(maplessh_mcp STATIC src/mcp_server.cpp)
 target_link_libraries(maplessh_mcp PUBLIC maplessh_core)
 if(MAPLE_BUILD_GUI)
 include(cmake/notices.cmake)
-add_executable(MapleSSH WIN32 src/app.cpp src/main_frame.cpp src/mcp_files.cpp src/file_browser.cpp src/dialogs.cpp src/terminal.cpp src/ssh_client.cpp resources/app.rc resources/app.manifest)
+add_executable(MapleSSH WIN32
+    src/app.cpp
+    src/main_frame.cpp
+    src/mcp_files.cpp
+    src/file_browser.cpp
+    src/monitor_panel.cpp
+    src/ui_theme.cpp
+    src/dialogs.cpp
+    src/terminal.cpp
+    src/ssh_client.cpp
+    resources/app.rc
+    resources/app.manifest)
 target_link_libraries(MapleSSH PRIVATE maplessh_files maplessh_mcp maple_vterm wx::core wx::base wx::aui wx::xml)
 target_include_directories(MapleSSH PRIVATE src resources "${CMAKE_BINARY_DIR}")
+target_compile_definitions(MapleSSH PRIVATE
+    MAPLE_RC_VERSION_CSV=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0
+    MAPLE_RC_VERSION_STR="${PROJECT_VERSION}")
 target_compile_options(MapleSSH PRIVATE /W4)
 set_target_properties(MapleSSH PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 endif()
@@ -77,5 +110,11 @@ target_link_libraries(maplessh_credentials_tests PRIVATE maplessh_core)
 add_test(NAME reusable_credentials_and_groups COMMAND maplessh_credentials_tests)
 target_link_libraries(maplessh_network_tests PRIVATE maplessh_core)
 add_test(NAME url_and_host_trust COMMAND maplessh_network_tests)
+add_executable(maplessh_updater_tests tests/updater_tests.cpp)
+target_link_libraries(maplessh_updater_tests PRIVATE maplessh_core)
+add_test(NAME github_updater COMMAND maplessh_updater_tests)
+add_executable(maplessh_monitor_tests tests/monitor_tests.cpp)
+target_link_libraries(maplessh_monitor_tests PRIVATE maplessh_files)
+add_test(NAME realtime_monitor_parser COMMAND maplessh_monitor_tests)
 add_executable(maplessh_integration_tests tests/integration_tests.cpp src/ssh_client.cpp)
 target_link_libraries(maplessh_integration_tests PRIVATE maplessh_files)

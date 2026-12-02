@@ -142,9 +142,14 @@ void SftpClient::Execute(const std::shared_ptr<Job>& job) {
                 if (entries.size() >= 4000 || name_bytes + filename.size() > 512 * 1024) { truncated = true; break; }
                 name_bytes += filename.size();
                 const bool permissions = (attributes.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) != 0;
+                const bool has_ids = (attributes.flags & LIBSSH2_SFTP_ATTR_UIDGID) != 0;
                 entries.push_back({filename, permissions && LIBSSH2_SFTP_S_ISDIR(attributes.permissions), permissions && LIBSSH2_SFTP_S_ISREG(attributes.permissions),
                     permissions && LIBSSH2_SFTP_S_ISLNK(attributes.permissions), (attributes.flags & LIBSSH2_SFTP_ATTR_SIZE) ? attributes.filesize : 0,
-                    (attributes.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ? attributes.mtime : 0});
+                    (attributes.flags & LIBSSH2_SFTP_ATTR_ACMODTIME) ? attributes.mtime : 0,
+                    permissions ? static_cast<std::uint32_t>(attributes.permissions) : 0U,
+                    has_ids ? static_cast<std::uint32_t>(attributes.uid) : 0U,
+                    has_ids ? static_cast<std::uint32_t>(attributes.gid) : 0U,
+                    has_ids});
             }
             close_handle();
             std::sort(entries.begin(), entries.end(), [](const auto& first, const auto& second) { return first.directory != second.directory ? first.directory : first.name < second.name; });

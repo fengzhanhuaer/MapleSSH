@@ -1,4 +1,4 @@
-param([string]$WxSource, [string]$PerlPath = 'perl.exe', [int]$Jobs = 8, [switch]$SkipPrepare, [switch]$Integration)
+param([string]$WxSource, [string]$PerlPath = 'perl.exe', [int]$Jobs = 8, [switch]$SkipPrepare, [switch]$Integration, [string]$Version)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $out = Join-Path $root 'out'
@@ -30,7 +30,8 @@ if (!(Test-Path -LiteralPath (Join-Path $openssl 'lib/libcrypto.lib'))) {
         if ($LASTEXITCODE -ne 0) { throw 'OpenSSL installation failed.' }
     } finally { Pop-Location }
 }
-& cmake.exe -S $root -B $build -A x64 "-DMAPLE_WX_SOURCE=$WxSource" "-DOPENSSL_ROOT_DIR=$openssl" -DMAPLE_DEPS_ONLY=OFF -DMAPLE_BUILD_GUI=ON
+$versionArg = if ($Version) { "-DMAPLE_VERSION=$Version" } else { "-UMAPLE_VERSION" }
+& cmake.exe -S $root -B $build -A x64 "-DMAPLE_WX_SOURCE=$WxSource" "-DOPENSSL_ROOT_DIR=$openssl" -DMAPLE_DEPS_ONLY=OFF -DMAPLE_BUILD_GUI=ON $versionArg
 if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed.' }
 & cmake.exe --build $build --config Release --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }

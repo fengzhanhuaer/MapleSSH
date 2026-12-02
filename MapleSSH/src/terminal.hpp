@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <vector>
+
 namespace maple {
 class TerminalPanel : public wxPanel {
 public:
@@ -18,6 +19,7 @@ public:
     void SetResize(std::function<void(int, int)> resize) { resize_ = std::move(resize); }
     void Copy();
     void Paste();
+    void ScrollToBottom();
     int Rows() const { return rows_; }
     int Columns() const { return columns_; }
 private:
@@ -42,6 +44,8 @@ private:
     int font_size_ = 11;
     int cell_width_ = 9;
     int cell_height_ = 18;
+    int pad_x_ = 8;
+    int pad_y_ = 6;
     int scroll_offset_ = 0;
     bool alternate_ = false;
     bool cursor_visible_ = true;
@@ -49,6 +53,8 @@ private:
     bool has_selection_ = false;
     wxPoint anchor_;
     wxPoint selection_end_;
+    wxRect copy_pill_rect_;
+    wxRect paste_pill_rect_;
     std::function<void(std::string)> sender_;
     std::function<void(int, int)> resize_;
 };

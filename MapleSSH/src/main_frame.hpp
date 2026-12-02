@@ -6,6 +6,7 @@
 #include "terminal.hpp"
 #include "mcp_server.hpp"
 #include "file_browser.hpp"
+#include "monitor_panel.hpp"
 #include "webdav.hpp"
 #include <wx/wx.h>
 #include <wx/aui/auibook.h>
@@ -13,14 +14,18 @@
 #include <wx/scrolwin.h>
 #include <wx/splitter.h>
 #include <atomic>
-#include <memory>
-#include <thread>
+#include <deque>
+#include <filesystem>
+#include <functional>
 #include <future>
 #include <map>
+#include <memory>
+#include <thread>
+
 namespace maple {
 class MainFrame : public wxFrame {
 public:
-    MainFrame(Storage storage, Vault vault);
+    MainFrame(Storage storage, Vault vault, std::function<void(std::filesystem::path)> on_relaunch = {});
     ~MainFrame() override;
 private:
     struct Tab {
@@ -29,10 +34,17 @@ private:
         TerminalPanel* terminal = nullptr;
         wxTextCtrl* command = nullptr;
         wxScrolledWindow* shortcuts = nullptr;
-        wxSplitterWindow* files_splitter = nullptr;
+        wxSplitterWindow* workbench_splitter = nullptr;
         wxWindow* terminal_area = nullptr;
+        wxAuiNotebook* bottom_book = nullptr;
         FileBrowserPanel* files_panel = nullptr;
-        int files_width = 320;
+        SystemMonitorPanel* monitor_panel = nullptr;
+        DockerMonitorPanel* docker_panel = nullptr;
+        wxPanel* docker_page = nullptr;
+        int bottom_height = 285;
+        std::deque<std::string> cmd_history;
+        int history_cursor = -1;
+        bool last_online_icon = false;
         std::unique_ptr<SshClient> client;
     };
     enum class JobKind { Save, Backup, List, Download };
@@ -54,10 +66,13 @@ private:
         std::string error;
         wxDialog* approval = nullptr;
     };
+
     void BuildTree();
+    void UpdateSessionIcons();
     void ToggleSidebar();
     void ToggleMcp();
     void ToggleFiles();
+    void CheckForUpdates();
     std::string InvokeMcpUi(std::function<std::string()> work);
     std::string McpListSessions();
     std::string McpSessionStatus(std::string_view id);
@@ -70,12 +85,12 @@ private:
     std::string SelectedId() const;
     void Edit(bool create);
     void Delete();
-    void GroupMenu(wxTreeEvent& event);
+    void TreeMenu(wxTreeEvent& event);
     void RenameSelectedGroup();
     void ManageCredentials();
     void ConnectTab(Tab& tab, const Session& session);
     void ConnectSelected();
-    void BuildCommandInput(Tab& tab);
+    void BuildTabWorkbench(Tab& tab);
     void RefreshQuickCommands();
     void EditQuickCommand(const std::string& id, const std::string& initial = {});
     void DeleteQuickCommand(const std::string& id);
@@ -91,12 +106,18 @@ private:
     void CompleteJob();
     void Close(wxCloseEvent& event);
     void ShowError(const std::exception& error);
+
     Storage storage_;
     Vault vault_;
     HostKeys keys_;
+    std::function<void(std::filesystem::path)> on_relaunch_;
     wxSplitterWindow* sidebar_splitter_ = nullptr;
-    int sidebar_width_ = 245;
+    wxPanel* sidebar_panel_ = nullptr;
+    wxTextCtrl* search_box_ = nullptr;
+    std::string search_filter_;
+    int sidebar_width_ = 250;
     wxTreeCtrl* tree_ = nullptr;
+    std::map<std::string, wxTreeItemId> session_tree_items_;
     wxAuiNotebook* notebook_ = nullptr;
     wxTimer timer_;
     std::vector<std::unique_ptr<Tab>> tabs_;
@@ -105,6 +126,7 @@ private:
     bool polling_ = false;
     bool mcp_enabled_ = false;
     bool files_visible_ = true;
+    bool relaunching_for_update_ = false;
     std::unique_ptr<McpServer> mcp_server_;
     std::atomic<bool> mcp_accepting_{false};
     std::map<std::string, McpFileJob> mcp_file_jobs_;

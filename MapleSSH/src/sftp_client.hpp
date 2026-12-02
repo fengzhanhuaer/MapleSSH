@@ -16,6 +16,10 @@ struct RemoteFile {
     bool symlink = false;
     std::uint64_t size = 0;
     std::uint64_t modified = 0;
+    std::uint32_t permissions = 0;
+    std::uint32_t uid = 0;
+    std::uint32_t gid = 0;
+    bool has_ids = false;
 };
 struct FileSnapshot {
     std::string id;

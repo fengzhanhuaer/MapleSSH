@@ -1,11 +1,15 @@
 #pragma once
 #include "model.hpp"
+#include "updater.hpp"
 #include "webdav.hpp"
 #include <wx/wx.h>
 #include <wx/spinctrl.h>
 #include <wx/combobox.h>
+#include <filesystem>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <thread>
 namespace maple {
 class QuickCommandDialog : public wxDialog {
 public:
@@ -78,5 +82,41 @@ private:
     void TestLogin();
     void PollTest(wxTimerEvent& event);
     void CancelTest();
+};
+class UpdateDialog : public wxDialog {
+public:
+    explicit UpdateDialog(wxWindow* parent);
+    ~UpdateDialog() override;
+    bool Upgraded() const { return upgraded_; }
+    std::string UpgradedVersion() const { return release_.latest_version; }
+private:
+    enum class Mode { Idle, Checking, Downloading };
+    void StartCheck();
+    void StartDownload();
+    void OnTimer(wxTimerEvent& event);
+    void RequestClose();
+
+    wxStaticText* status_label_ = nullptr;
+    wxTextCtrl* notes_box_ = nullptr;
+    wxGauge* gauge_ = nullptr;
+    wxStaticText* progress_label_ = nullptr;
+    wxButton* check_btn_ = nullptr;
+    wxButton* upgrade_btn_ = nullptr;
+    wxButton* browser_btn_ = nullptr;
+    wxButton* cancel_btn_ = nullptr;
+    wxTimer timer_;
+
+    std::mutex mutex_;
+    Mode mode_ = Mode::Idle;
+    bool task_done_ = false;
+    bool closing_ = false;
+    bool upgraded_ = false;
+    std::string task_error_;
+    std::string stage_text_;
+    std::uint64_t downloaded_bytes_ = 0;
+    std::uint64_t total_bytes_ = 0;
+    ReleaseInfo release_;
+    std::filesystem::path staged_path_;
+    std::jthread worker_;
 };
 }

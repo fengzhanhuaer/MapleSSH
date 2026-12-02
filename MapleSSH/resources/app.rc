@@ -1,8 +1,14 @@
 #include <windows.h>
+#ifndef MAPLE_RC_VERSION_CSV
+#define MAPLE_RC_VERSION_CSV 0,2,0,0
+#endif
+#ifndef MAPLE_RC_VERSION_STR
+#define MAPLE_RC_VERSION_STR "0.2.0"
+#endif
 THIRD_PARTY_NOTICES RCDATA "third-party.txt"
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION MAPLE_RC_VERSION_CSV
+PRODUCTVERSION MAPLE_RC_VERSION_CSV
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_APP
 BEGIN
@@ -10,10 +16,10 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "MapleSSH Portable SSH Client\0"
-            VALUE "FileVersion", "0.1.0\0"
+            VALUE "FileDescription", "MapleSSH Portable SSH Workbench\0"
+            VALUE "FileVersion", MAPLE_RC_VERSION_STR "\0"
             VALUE "ProductName", "MapleSSH\0"
-            VALUE "ProductVersion", "0.1.0\0"
+            VALUE "ProductVersion", MAPLE_RC_VERSION_STR "\0"
             VALUE "OriginalFilename", "MapleSSH.exe\0"
         END
     END
