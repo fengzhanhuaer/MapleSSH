@@ -16,6 +16,7 @@ public:
 private:
     void Browse(std::string path);
     void Upload();
+    void UploadDirectory();
     void Download();
     void EnterDirectory(std::string directory);
     void ContextMenu(wxContextMenuEvent& event);

@@ -4,6 +4,7 @@
 #include "ui_theme.hpp"
 #include <wx/clipbrd.h>
 #include <wx/dataobj.h>
+#include <wx/dirdlg.h>
 #include <wx/filedlg.h>
 #include <wx/imaglist.h>
 #include <algorithm>
@@ -106,8 +107,9 @@ FileBrowserPanel::FileBrowserPanel(wxWindow* parent, std::function<std::shared_p
 
     make_btn(wxS("刷新"), theme::UiIcon::Refresh, wxS("重新加载当前远程目录"), [this] { Browse(directory_); });
     make_btn(wxS("上级"), theme::UiIcon::UpDir, wxS("返回上一级目录"), [this] { Browse(RemoteParent(directory_)); });
-    make_btn(wxS("上传…"), theme::UiIcon::CloudUpload, wxS("上传本机普通文件到当前远程目录"), [this] { Upload(); });
-    make_btn(wxS("下载…"), theme::UiIcon::CloudDownload, wxS("将所选远程普通文件下载到本机"), [this] { Download(); });
+    make_btn(wxS("上传文件…"), theme::UiIcon::CloudUpload, wxS("上传本机普通文件到当前远程目录"), [this] { Upload(); });
+    make_btn(wxS("上传目录…"), theme::UiIcon::FolderYellow, wxS("递归上传本机文件夹到当前远程目录"), [this] { UploadDirectory(); });
+    make_btn(wxS("下载…"), theme::UiIcon::CloudDownload, wxS("下载所选远程文件或递归下载所选目录到本机"), [this] { Download(); });
     make_btn(wxS("cd 跳转"), std::nullopt, wxS("向终端发送安全引用的 cd 命令切换到当前目录"), [this] { EnterDirectory(directory_); });
 
     progress_ = new wxGauge(toolbar_panel, wxID_ANY, 100, wxDefaultPosition, FromDIP(wxSize(90, 16)));
@@ -282,10 +284,53 @@ void FileBrowserPanel::Upload() {
     } catch (const std::exception& error) { Error(error); }
 }
 
+void FileBrowserPanel::UploadDirectory() {
+    if (!connected_) return;
+    wxDirDialog choose(this, wxS("选择要上传的本地目录"), wxEmptyString, wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+    if (choose.ShowModal() != wxID_OK) return;
+    try {
+        const auto local = std::filesystem::path(choose.GetPath().ToStdWstring());
+        const auto leaf_w = local.filename();
+        if (leaf_w.empty()) throw std::runtime_error("不能直接上传磁盘根目录，请选择具体文件夹");
+        const auto name = wxString(leaf_w.wstring()).ToStdString(wxConvUTF8);
+        const auto target = JoinRemotePath(directory_, name);
+        const auto existing = std::find_if(entries_.begin(), entries_.end(), [&](const auto& entry) { return entry.name == name; });
+        bool overwrite = false;
+        if (existing != entries_.end()) {
+            if (!existing->directory) throw std::runtime_error("远程已存在同名非目录项，无法上传目录");
+            if (wxMessageBox(wxS("远程已存在同名目录，是否合并并覆盖其中的同名文件？\n") + wxString::FromUTF8(target),
+                    wxS("确认目录上传覆盖"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
+            overwrite = true;
+        }
+        Watch(ActiveFiles()->Submit(FileOperation::UploadDirectory, target, local, overwrite));
+    } catch (const std::exception& error) { Error(error); }
+}
+
 void FileBrowserPanel::Download() {
     const auto* entry = Selected(); if (!connected_ || !entry) return;
     try {
-        if (!entry->regular) throw std::runtime_error("仅支持下载普通文件，不递归下载目录或符号链接");
+        if (entry->directory) {
+            if (entry->name == "..") throw std::runtime_error("请选择具体目录后再下载");
+            const auto remote = JoinRemotePath(directory_, entry->name);
+            wxDirDialog choose(this, wxS("选择本地保存位置（将在此处创建目录 “") + wxString::FromUTF8(entry->name) + wxS("”）"),
+                wxEmptyString, wxDD_DEFAULT_STYLE | wxDD_DIR_MUST_EXIST);
+            if (choose.ShowModal() != wxID_OK) return;
+            auto safe_name = wxString::FromUTF8(entry->name);
+            if (safe_name.find_first_of(wxS("<>:\"/\\|?*")) != wxString::npos) {
+                throw std::runtime_error("远程目录名包含 Windows 不支持的字符");
+            }
+            const auto dest = std::filesystem::path(choose.GetPath().ToStdWstring()) / safe_name.ToStdWstring();
+            bool overwrite = false;
+            if (std::filesystem::exists(dest)) {
+                if (!std::filesystem::is_directory(dest)) throw std::runtime_error("本机目标路径已存在同名普通文件，无法下载目录");
+                if (wxMessageBox(wxS("本机已存在同名目录，是否覆盖其中的同名文件？\n") + wxString(dest.wstring()),
+                        wxS("确认目录下载覆盖"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
+                overwrite = true;
+            }
+            Watch(ActiveFiles()->Submit(FileOperation::DownloadDirectory, remote, dest, overwrite));
+            return;
+        }
+        if (!entry->regular) throw std::runtime_error("仅支持下载普通文件或目录，不支持下载符号链接及特殊文件");
         const auto remote = JoinRemotePath(directory_, entry->name);
         auto name = wxString::FromUTF8(entry->name);
         if (name.find_first_of(wxS("<>:\"/\\|?*")) != wxString::npos) name = wxS("download.bin");
@@ -306,20 +351,26 @@ void FileBrowserPanel::ContextMenu(wxContextMenuEvent& event) {
             if (row >= 0) list_->SetItemState(row, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED, wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED);
         }
         const auto* entry = Selected();
+        const bool can_download_dir = entry && entry->directory && entry->name != "..";
+        const bool can_download_file = entry && entry->regular;
         const auto target_dir = entry && entry->directory ? (entry->name == ".." ? RemoteParent(directory_) : JoinRemotePath(directory_, entry->name)) : directory_;
         const auto full_path = entry && entry->name != ".." ? JoinRemotePath(directory_, entry->name) : directory_;
 
+        enum { IdUploadDir = wxID_HIGHEST + 501 };
         wxMenu menu;
-        menu.Append(wxID_OPEN, wxS("上传到当前目录…"));
-        menu.Append(wxID_SAVEAS, wxS("下载所选文件…"));
+        menu.Append(wxID_OPEN, wxS("上传文件到当前目录…"));
+        menu.Append(IdUploadDir, wxS("上传目录到当前目录…"));
+        menu.Append(wxID_SAVEAS, can_download_dir ? wxS("下载所选目录…") : wxS("下载所选文件…"));
         menu.AppendSeparator();
         menu.Append(wxID_COPY, wxS("复制远程完整路径"));
         menu.Append(wxID_FORWARD, entry && entry->directory ? wxS("在终端 cd 到所选目录") : wxS("在终端 cd 到当前目录"));
         menu.Enable(wxID_OPEN, connected_ && watching_.empty());
-        menu.Enable(wxID_SAVEAS, connected_ && watching_.empty() && entry && entry->regular);
+        menu.Enable(IdUploadDir, connected_ && watching_.empty());
+        menu.Enable(wxID_SAVEAS, connected_ && watching_.empty() && (can_download_file || can_download_dir));
         menu.Enable(wxID_COPY, connected_ && full_path.starts_with('/'));
         menu.Enable(wxID_FORWARD, connected_ && target_dir.starts_with('/'));
         menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { Upload(); }, wxID_OPEN);
+        menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { UploadDirectory(); }, IdUploadDir);
         menu.Bind(wxEVT_MENU, [this](wxCommandEvent&) { Download(); }, wxID_SAVEAS);
         menu.Bind(wxEVT_MENU, [full_path](wxCommandEvent&) {
             if (wxTheClipboard->Open()) {
@@ -488,7 +539,7 @@ void FileBrowserPanel::Poll(bool connected) {
                 } else if (snapshot.state == "succeeded") {
                     status_->SetForegroundColour(theme::AccentGreen());
                     status_->SetLabel(wxS("传输完成"));
-                    if (connected && snapshot.operation == FileOperation::Upload) Browse(directory_);
+                    if (connected && (snapshot.operation == FileOperation::Upload || snapshot.operation == FileOperation::UploadDirectory)) Browse(directory_);
                 } else {
                     status_->SetForegroundColour(theme::AccentRed());
                     status_->SetLabel(wxString::FromUTF8(snapshot.state == "cancelled" ? "文件任务已取消" : snapshot.error));

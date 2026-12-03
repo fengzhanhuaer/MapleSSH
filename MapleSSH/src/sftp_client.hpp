@@ -8,7 +8,7 @@
 #include <thread>
 
 namespace maple {
-enum class FileOperation { List, Upload, Download };
+enum class FileOperation { List, Upload, Download, UploadDirectory, DownloadDirectory };
 struct RemoteFile {
     std::string name;
     bool directory = false;
