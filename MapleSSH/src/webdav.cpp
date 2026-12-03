@@ -268,6 +268,51 @@ Bytes WebDavClient::Download(const std::string& name) {
     if (response.status != 200) throw std::runtime_error("备份下载失败，HTTP " + std::to_string(response.status));
     return std::move(response.body);
 }
+void WebDavClient::Delete(const std::string& name) {
+    if (!SafeName(name)) throw std::runtime_error("备份文件名无效");
+    const auto response = Request(L"DELETE", Wide(name), {});
+    if (response.status != 200 && response.status != 204 && response.status != 404) {
+        throw std::runtime_error("删除备份失败，HTTP " + std::to_string(response.status));
+    }
+}
+std::vector<std::string> SelectBackupsToPrune(std::vector<std::string> names, int max_backups, std::string_view protected_name) {
+    const int limit = std::clamp(max_backups, 1, MaxBackupLimit);
+    std::sort(names.rbegin(), names.rend());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    std::vector<std::string> kept;
+    kept.reserve(static_cast<std::size_t>(limit));
+    if (!protected_name.empty()) {
+        kept.emplace_back(protected_name);
+    }
+    std::vector<std::string> prune;
+    for (const auto& name : names) {
+        if (!protected_name.empty() && name == protected_name) continue;
+        if (static_cast<int>(kept.size()) < limit) {
+            kept.push_back(name);
+        } else {
+            prune.push_back(name);
+        }
+    }
+    return prune;
+}
+PruneResult WebDavClient::PruneOldBackups(int max_backups, std::string_view protected_name) {
+    PruneResult result;
+    const auto targets = SelectBackupsToPrune(List(), max_backups, protected_name);
+    for (const auto& name : targets) {
+        if (cancelled_) {
+            result.error = "操作已取消";
+            break;
+        }
+        try {
+            Delete(name);
+            result.deleted.push_back(name);
+        } catch (const std::exception& error) {
+            result.failed.push_back(name);
+            if (result.error.empty()) result.error = error.what();
+        }
+    }
+    return result;
+}
 std::string WebDavClient::NewBackupName() {
     const auto now = std::time(nullptr);
     std::tm calendar{};

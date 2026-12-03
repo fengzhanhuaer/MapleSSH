@@ -87,6 +87,7 @@ private:
     wxTextCtrl* username_;
     wxTextCtrl* password_;
     wxTextCtrl* directory_;
+    wxSpinCtrl* max_backups_;
     wxButton* test_;
     wxStaticText* test_status_;
     wxTimer test_timer_;
@@ -97,6 +98,36 @@ private:
     void TestLogin();
     void PollTest(wxTimerEvent& event);
     void CancelTest();
+};
+class BackupManagerDialog : public wxDialog {
+public:
+    BackupManagerDialog(wxWindow* parent, WebDavSettings settings, std::vector<std::string> names);
+    ~BackupManagerDialog() override;
+    std::string SelectedBackup() const { return selected_; }
+private:
+    struct DeleteOutcome {
+        std::vector<std::string> deleted;
+        std::string error;
+    };
+    WebDavSettings settings_;
+    std::vector<std::string> names_;
+    std::string selected_;
+    wxStaticText* summary_ = nullptr;
+    wxListBox* list_ = nullptr;
+    wxStaticText* status_ = nullptr;
+    wxButton* restore_btn_ = nullptr;
+    wxButton* delete_btn_ = nullptr;
+    wxButton* prune_btn_ = nullptr;
+    wxButton* close_btn_ = nullptr;
+    wxTimer timer_;
+    std::shared_ptr<WebDavClient> client_;
+    std::future<DeleteOutcome> pending_;
+    bool closing_ = false;
+    void RefreshList(int prefer_index = 0);
+    void UpdateButtons();
+    void StartDelete(std::vector<std::string> targets, const wxString& progress_text);
+    void PollDelete(wxTimerEvent& event);
+    void CancelOrClose();
 };
 class UpdateDialog : public wxDialog {
 public:

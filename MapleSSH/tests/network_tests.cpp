@@ -59,6 +59,26 @@ int main() {
         Require(BackupNameFromHref(endpoint, L"https://foreign.test/dav/MapleSSH/maplessh-x.msb").empty(), "cross-origin href accepted");
         Require(BackupNameFromHref(endpoint, L"/dav/MapleSSH/%2e%2e/maplessh-x.msb").empty(), "traversal href accepted");
         Require(BackupNameFromHref(endpoint, L"/dav/MapleSSH/nested/maplessh-x.msb").empty(), "nested href accepted");
+
+        // Retention selection: keep newest N, never delete protected newly uploaded backup
+        const std::vector<std::string> history{
+            "maplessh-20261101T000001Z-aaa.msb",
+            "maplessh-20261103T000003Z-ccc.msb",
+            "maplessh-20261102T000002Z-bbb.msb",
+            "maplessh-20261104T000004Z-ddd.msb",
+            "maplessh-20261103T000003Z-ccc.msb"
+        };
+        Require(SelectBackupsToPrune(history, 5).empty(), "prune deleted backups within limit");
+        const auto pruned2 = SelectBackupsToPrune(history, 2);
+        Require(pruned2.size() == 2 &&
+            pruned2[0] == "maplessh-20261102T000002Z-bbb.msb" &&
+            pruned2[1] == "maplessh-20261101T000001Z-aaa.msb", "prune did not pick oldest backups");
+        const auto pruned_protected = SelectBackupsToPrune(history, 2, "maplessh-20261101T000001Z-aaa.msb");
+        Require(pruned_protected.size() == 2 &&
+            pruned_protected[0] == "maplessh-20261103T000003Z-ccc.msb" &&
+            pruned_protected[1] == "maplessh-20261102T000002Z-bbb.msb", "protected backup was pruned");
+        const auto pruned_unlisted = SelectBackupsToPrune(history, 2, "maplessh-20261105T000005Z-eee.msb");
+        Require(pruned_unlisted.size() == 3, "protected unlisted backup did not reserve slot");
         std::filesystem::create_directories(directory);
         HostKeys keys(directory / "known_hosts");
         Require(keys.Check("host", 22, "ssh-ed25519", "key-one") == Trust::Unknown, "new host unexpectedly trusted");

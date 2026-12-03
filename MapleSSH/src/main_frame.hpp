@@ -94,6 +94,7 @@ private:
         Vault vault;
         std::vector<std::string> names;
         Vault restored;
+        PruneResult prune;
         std::shared_ptr<WebDavClient> client;
     };
     struct McpFileJob {

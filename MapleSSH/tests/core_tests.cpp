@@ -40,11 +40,17 @@ int main(int argc, char** argv) {
             Vault vault;
             vault.credentials.push_back(ExampleCredential());
             vault.sessions.push_back(Example());
-            vault.webdav = {"https://example.test/dav/", "webdav-user", "webdav-secret", "MapleSSH"};
+            vault.webdav = {"https://example.test/dav/", "webdav-user", "webdav-secret", "MapleSSH", 25};
             const auto restored = ParseVault(SerializeVault(vault));
             Require(restored.sessions.at(0).name == "开发板", "unicode session name lost");
             Require(restored.sessions.at(0).port == 35520, "port lost");
             Require(restored.webdav.password == "webdav-secret", "local credential lost");
+            Require(restored.webdav.max_backups == 25, "webdav max_backups lost");
+            auto invalid_limit = vault;
+            invalid_limit.webdav.max_backups = 0;
+            Rejects([&] { SerializeVault(invalid_limit); });
+            invalid_limit.webdav.max_backups = MaxBackupLimit + 1;
+            Rejects([&] { SerializeVault(invalid_limit); });
         }},
         {"backup_whitelist", [] {
             Vault vault;

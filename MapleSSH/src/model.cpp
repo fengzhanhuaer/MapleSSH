@@ -281,14 +281,41 @@ Session MakeSessionCopy(const Vault& vault, const Session& source) {
 }
 std::string SerializeVault(const Vault& vault) {
     CheckString(vault.webdav.url, 8192); CheckString(vault.webdav.username, 1024); CheckString(vault.webdav.password, 65536); CheckString(vault.webdav.directory, 1024);
+    if (vault.webdav.max_backups < 1 || vault.webdav.max_backups > MaxBackupLimit) {
+        throw std::runtime_error("云端备份保留份数须为 1–100");
+    }
     auto object = CatalogJson(vault, "maplessh-vault");
-    object["webdav"] = {{"url", vault.webdav.url}, {"username", vault.webdav.username}, {"password", vault.webdav.password}, {"directory", vault.webdav.directory}};
+    object["webdav"] = {
+        {"url", vault.webdav.url},
+        {"username", vault.webdav.username},
+        {"password", vault.webdav.password},
+        {"directory", vault.webdav.directory},
+        {"max_backups", vault.webdav.max_backups}
+    };
     return Dump(object);
 }
 Vault ParseVault(std::string_view text) {
     const auto object = Parse(text); auto vault = ReadCatalog(object, "maplessh-vault", true);
-    const auto& settings = object.at("webdav"); ExactFields(settings, {"url", "username", "password", "directory"});
-    vault.webdav = {settings.at("url").get<std::string>(), settings.at("username").get<std::string>(), settings.at("password").get<std::string>(), settings.at("directory").get<std::string>()};
+    const auto& settings = object.at("webdav");
+    if (settings.is_object() && settings.contains("max_backups")) {
+        ExactFields(settings, {"url", "username", "password", "directory", "max_backups"});
+    } else {
+        ExactFields(settings, {"url", "username", "password", "directory"});
+    }
+    int max_backups = DefaultMaxBackups;
+    if (settings.contains("max_backups")) {
+        if (!settings.at("max_backups").is_number_integer()) throw std::runtime_error("云端备份保留份数无效");
+        const auto value = settings.at("max_backups").get<std::int64_t>();
+        if (value < 1 || value > MaxBackupLimit) throw std::runtime_error("云端备份保留份数须为 1–100");
+        max_backups = static_cast<int>(value);
+    }
+    vault.webdav = {
+        settings.at("url").get<std::string>(),
+        settings.at("username").get<std::string>(),
+        settings.at("password").get<std::string>(),
+        settings.at("directory").get<std::string>(),
+        max_backups
+    };
     SerializeVault(vault); return vault;
 }
 std::string SerializeBackup(const Vault& vault) { return Dump(CatalogJson(vault, "maplessh-backup")); }

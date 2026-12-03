@@ -12,8 +12,14 @@ struct WebEndpoint {
     std::uint16_t port = 443;
     bool secure = true;
 };
+struct PruneResult {
+    std::vector<std::string> deleted;
+    std::vector<std::string> failed;
+    std::string error;
+};
 WebEndpoint ParseEndpoint(const WebDavSettings& settings);
 std::string BackupNameFromHref(const WebEndpoint& endpoint, std::wstring_view href);
+std::vector<std::string> SelectBackupsToPrune(std::vector<std::string> names, int max_backups, std::string_view protected_name = {});
 class WebDavClient {
 public:
     explicit WebDavClient(WebDavSettings settings);
@@ -22,6 +28,8 @@ public:
     std::vector<std::string> List();
     void Upload(const std::string& name, const Bytes& content);
     Bytes Download(const std::string& name);
+    void Delete(const std::string& name);
+    PruneResult PruneOldBackups(int max_backups, std::string_view protected_name = {});
     static std::string NewBackupName();
 private:
     struct Response { unsigned long status; Bytes body; };

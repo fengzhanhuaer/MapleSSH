@@ -135,7 +135,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     backup->Append(IdSettings, wxS("WebDAV 设置…"));
     backup->AppendSeparator();
     backup->Append(IdBackup, wxS("手动备份…"));
-    backup->Append(IdRestore, wxS("手动恢复…"));
+    backup->Append(IdRestore, wxS("管理备份 / 恢复…"));
     backup->Append(IdCancel, wxS("取消当前操作"));
 
     auto* view = new wxMenu;
@@ -171,7 +171,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     toolbar->AddTool(IdCredentials, wxS("凭据"), theme::IconBundle(theme::UiIcon::Key, 16), wxS("管理可复用的账号密码与私钥"));
     toolbar->AddSeparator();
     toolbar->AddTool(IdBackup, wxS("备份"), theme::IconBundle(theme::UiIcon::CloudUpload, 16), wxS("手动备份到 WebDAV"));
-    toolbar->AddTool(IdRestore, wxS("恢复"), theme::IconBundle(theme::UiIcon::CloudDownload, 16), wxS("从 WebDAV 恢复配置"));
+    toolbar->AddTool(IdRestore, wxS("恢复"), theme::IconBundle(theme::UiIcon::CloudDownload, 16), wxS("管理云端备份、删除旧备份或恢复配置"));
     toolbar->AddTool(IdSettings, wxS("WebDAV"), theme::IconBundle(theme::UiIcon::Settings, 16), wxS("WebDAV 连接设置"));
     toolbar->AddSeparator();
     toolbar->AddCheckTool(IdToggleSidebar, wxS("会话栏"), theme::IconBundle(theme::UiIcon::Sidebar, 16), wxBitmapBundle(), wxS("收起或展开左侧会话栏 (Ctrl+Shift+L)"));
@@ -1285,12 +1285,21 @@ void MainFrame::Backup() {
         job->kind = JobKind::Backup;
         job->client = std::make_shared<WebDavClient>(vault_.webdav);
         job->name = WebDavClient::NewBackupName();
-        if (wxMessageBox(wxS("将会话（含串口配置）、SSH 密码、私钥和快捷命令上传到所设置的 WebDAV。\n不包含本机指纹或 WebDAV 登录资料。确认备份？"), wxS("手动备份"), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION, this) != wxYES) return;
+        const int max_backups = std::clamp(vault_.webdav.max_backups, 1, MaxBackupLimit);
+        const auto prompt = wxString::Format(
+            wxS("将会话（含串口配置）、SSH 密码、私钥和快捷命令上传到所设置的 WebDAV。\n云端最多保留 %d 份备份，超出将自动删除最旧备份（不包含本机指纹或 WebDAV 登录资料）。\n确认备份？"),
+            max_backups);
+        if (wxMessageBox(prompt, wxS("手动备份"), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION, this) != wxYES) return;
         auto catalog = vault_;
         catalog.webdav = {};
-        Launch(job, [catalog = std::move(catalog)](Job& state) {
+        Launch(job, [catalog = std::move(catalog), max_backups](Job& state) {
             const auto content = SerializeBackup(catalog);
             state.client->Upload(state.name, Bytes(content.begin(), content.end()));
+            try {
+                state.prune = state.client->PruneOldBackups(max_backups, state.name);
+            } catch (const std::exception& error) {
+                state.prune.error = error.what();
+            }
         });
     } catch (const std::exception& error) { ShowError(error); }
 }
@@ -1331,16 +1340,25 @@ void MainFrame::CompleteJob() {
             RefreshQuickCommands();
             SetStatusText(wxS("配置已保存"), 0);
             break;
-        case JobKind::Backup:
-            wxMessageBox(wxS("备份已上传并通过回读校验：\n") + wxString::FromUTF8(completed->name), wxS("备份成功"), wxOK | wxICON_INFORMATION, this);
+        case JobKind::Backup: {
+            const int limit = std::clamp(vault_.webdav.max_backups, 1, MaxBackupLimit);
+            wxString message = wxS("备份已上传并通过回读校验：\n") + wxString::FromUTF8(completed->name);
+            if (!completed->prune.deleted.empty()) {
+                message += wxString::Format(wxS("\n\n已自动清理 %zu 份超额旧备份（当前保留上限：%d 份）。"),
+                    completed->prune.deleted.size(), limit);
+            }
+            if (!completed->prune.error.empty()) {
+                message += wxS("\n\n注意：旧备份清理未完全完成：") + wxString::FromUTF8(completed->prune.error);
+            }
+            wxMessageBox(message, wxS("备份成功"), wxOK | wxICON_INFORMATION, this);
             break;
+        }
         case JobKind::List: {
-            if (completed->names.empty()) { wxMessageBox(wxS("该目录没有 MapleSSH 备份"), wxS("手动恢复"), wxOK | wxICON_INFORMATION, this); break; }
-            wxArrayString choices;
-            for (const auto& label : BackupLabels(completed->names)) choices.Add(wxString::FromUTF8(label));
-            wxSingleChoiceDialog choice(this, wxS("选择要恢复的备份（本机时间，最新在前）"), wxS("手动恢复"), choices);
-            choice.SetSelection(0);
-            if (choice.ShowModal() == wxID_OK) StartDownload(completed->names.at(choice.GetSelection()));
+            if (completed->names.empty()) { wxMessageBox(wxS("该目录没有 MapleSSH 备份"), wxS("管理云端备份"), wxOK | wxICON_INFORMATION, this); break; }
+            BackupManagerDialog dialog(this, vault_.webdav, completed->names);
+            if (dialog.ShowModal() == wxID_OK && !dialog.SelectedBackup().empty()) {
+                StartDownload(dialog.SelectedBackup());
+            }
             break;
         }
         case JobKind::Download: {

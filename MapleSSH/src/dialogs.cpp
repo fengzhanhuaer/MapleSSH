@@ -1,4 +1,5 @@
 #include "dialogs.hpp"
+#include "backup_labels.hpp"
 #include "crypto.hpp"
 #include "monitor_client.hpp"
 #include "serial_client.hpp"
@@ -377,6 +378,15 @@ WebDavDialog::WebDavDialog(wxWindow* parent, WebDavSettings initial)
     username_ = Field(this, grid, wxS("账号"), result_.username);
     password_ = Field(this, grid, wxS("密码"), result_.password, wxTE_PASSWORD);
     directory_ = Field(this, grid, wxS("备份子目录"), result_.directory);
+    grid->Add(new wxStaticText(this, wxID_ANY, wxS("最多保留份数")), 0, wxALIGN_CENTER_VERTICAL);
+    auto* retention_row = new wxBoxSizer(wxHORIZONTAL);
+    max_backups_ = new wxSpinCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, FromDIP(wxSize(96, -1)),
+        wxSP_ARROW_KEYS, 1, MaxBackupLimit, std::clamp(result_.max_backups, 1, MaxBackupLimit));
+    retention_row->Add(max_backups_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
+    auto* retention_hint = new wxStaticText(this, wxID_ANY, wxS("份（1–100，每次备份校验后自动删除更旧文件）"));
+    retention_hint->SetForegroundColour(theme::TextSecondary());
+    retention_row->Add(retention_hint, 1, wxALIGN_CENTER_VERTICAL);
+    grid->Add(retention_row, 1, wxEXPAND);
     layout->Add(grid, 1, wxEXPAND | wxLEFT | wxRIGHT, 16);
     auto* testing = new wxBoxSizer(wxHORIZONTAL);
     test_ = new wxButton(this, wxID_ANY, wxS("测试登录"));
@@ -413,7 +423,8 @@ WebDavDialog::~WebDavDialog() {
     if (test_result_.valid()) test_result_.wait();
 }
 WebDavSettings WebDavDialog::ReadSettings() const {
-    auto settings = WebDavSettings{Text(url_), Text(username_), Text(password_), Text(directory_)};
+    auto settings = WebDavSettings{Text(url_), Text(username_), Text(password_), Text(directory_),
+        std::clamp(max_backups_->GetValue(), 1, MaxBackupLimit)};
     ParseEndpoint(settings);
     if (settings.username.empty() || settings.password.empty()) throw std::runtime_error("请输入 WebDAV 账号和密码");
     return settings;
@@ -429,6 +440,7 @@ void WebDavDialog::TestLogin() {
         test_client_ = std::move(client);
         closing_ = false;
         for (auto* field : {url_, username_, password_, directory_}) field->Disable();
+        max_backups_->Disable();
         FindWindow(wxID_OK)->Disable(); test_->Disable(); test_->SetLabel(wxS("正在测试…"));
         test_status_->SetLabel(wxS("正在验证账号及 WebDAV 目录访问…"));
         test_timer_.Start(80);
@@ -442,6 +454,7 @@ void WebDavDialog::PollTest(wxTimerEvent&) {
     test_timer_.Stop(); test_client_.reset();
     if (closing_) { EndModal(wxID_CANCEL); return; }
     for (auto* field : {url_, username_, password_, directory_}) field->Enable();
+    max_backups_->Enable();
     FindWindow(wxID_OK)->Enable(); test_->Enable(); test_->SetLabel(wxS("测试登录"));
     test_status_->SetLabel(error.empty() ? wxString(wxS("登录成功，WebDAV 目录可访问。\n未上传文件；备份写入权限将在实际备份时验证。")) : wxS("测试失败：") + wxString::FromUTF8(error));
     test_status_->Wrap(450); Layout();
@@ -450,6 +463,158 @@ void WebDavDialog::CancelTest() {
     if (!test_result_.valid()) { EndModal(wxID_CANCEL); return; }
     closing_ = true; test_client_->Cancel();
     test_status_->SetLabel(wxS("正在取消测试，请稍候…"));
+}
+
+BackupManagerDialog::BackupManagerDialog(wxWindow* parent, WebDavSettings settings, std::vector<std::string> names)
+    : wxDialog(parent, wxID_ANY, wxS("管理云端备份与恢复"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+      settings_(std::move(settings)), names_(std::move(names)), timer_(this) {
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    summary_ = new wxStaticText(this, wxID_ANY, wxEmptyString);
+    layout->Add(summary_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+
+    list_ = new wxListBox(this, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(520, 250)));
+    layout->Add(list_, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+
+    status_ = new wxStaticText(this, wxID_ANY, wxS("双击或点击“恢复所选备份”可恢复；也可直接删除不需要的旧备份。"));
+    status_->SetForegroundColour(theme::TextSecondary());
+    layout->Add(status_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+
+    auto* actions = new wxBoxSizer(wxHORIZONTAL);
+    delete_btn_ = new wxButton(this, wxID_ANY, wxS("删除所选备份"));
+    prune_btn_ = new wxButton(this, wxID_ANY, wxS("清理超额旧备份"));
+    restore_btn_ = new wxButton(this, wxID_OK, wxS("恢复所选备份"));
+    close_btn_ = new wxButton(this, wxID_CANCEL, wxS("关闭"));
+    actions->Add(delete_btn_, 0, wxRIGHT, 8);
+    actions->Add(prune_btn_, 0, wxRIGHT, 8);
+    actions->AddStretchSpacer();
+    actions->Add(restore_btn_, 0, wxRIGHT, 8);
+    actions->Add(close_btn_, 0);
+    layout->Add(actions, 0, wxEXPAND | wxALL, 16);
+
+    SetSizerAndFit(layout);
+    SetMinSize(FromDIP(wxSize(580, 400)));
+    RefreshList(0);
+
+    list_->Bind(wxEVT_LISTBOX, [this](wxCommandEvent&) { UpdateButtons(); });
+    list_->Bind(wxEVT_LISTBOX_DCLICK, [this](wxCommandEvent&) {
+        if (pending_.valid()) return;
+        const int sel = list_->GetSelection();
+        if (sel != wxNOT_FOUND && static_cast<std::size_t>(sel) < names_.size()) {
+            selected_ = names_.at(static_cast<std::size_t>(sel));
+            EndModal(wxID_OK);
+        }
+    });
+    restore_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (pending_.valid()) return;
+        const int sel = list_->GetSelection();
+        if (sel == wxNOT_FOUND || static_cast<std::size_t>(sel) >= names_.size()) return;
+        selected_ = names_.at(static_cast<std::size_t>(sel));
+        EndModal(wxID_OK);
+    });
+    delete_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (pending_.valid()) return;
+        const int sel = list_->GetSelection();
+        if (sel == wxNOT_FOUND || static_cast<std::size_t>(sel) >= names_.size()) return;
+        const auto name = names_.at(static_cast<std::size_t>(sel));
+        const auto label = list_->GetString(static_cast<unsigned int>(sel));
+        const auto msg = wxString::Format(wxS("永久删除云端备份“%s”？\n文件：%s\n删除后无法撤销。"),
+            label, wxString::FromUTF8(name));
+        if (wxMessageBox(msg, wxS("删除旧备份"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
+        StartDelete({name}, wxS("正在删除所选备份…"));
+    });
+    prune_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        if (pending_.valid()) return;
+        const auto targets = SelectBackupsToPrune(names_, settings_.max_backups);
+        if (targets.empty()) return;
+        const auto msg = wxString::Format(wxS("将保留最新的 %d 份备份，并永久删除更旧的 %zu 份云端备份。\n确认清理？"),
+            std::clamp(settings_.max_backups, 1, MaxBackupLimit), targets.size());
+        if (wxMessageBox(msg, wxS("清理超额旧备份"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return;
+        StartDelete(targets, wxString::Format(wxS("正在清理 %zu 份超额旧备份…"), targets.size()));
+    });
+    close_btn_->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { CancelOrClose(); });
+    Bind(wxEVT_TIMER, &BackupManagerDialog::PollDelete, this, timer_.GetId());
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& event) {
+        if (pending_.valid() && event.CanVeto()) { CancelOrClose(); event.Veto(); }
+        else event.Skip();
+    });
+}
+BackupManagerDialog::~BackupManagerDialog() {
+    timer_.Stop();
+    if (client_) client_->Cancel();
+    if (pending_.valid()) pending_.wait();
+}
+void BackupManagerDialog::RefreshList(int prefer_index) {
+    list_->Clear();
+    const auto labels = BackupLabels(names_);
+    for (const auto& label : labels) list_->Append(wxString::FromUTF8(label));
+    if (!names_.empty()) {
+        const int idx = std::clamp(prefer_index, 0, static_cast<int>(names_.size()) - 1);
+        list_->SetSelection(idx);
+    }
+    const int limit = std::clamp(settings_.max_backups, 1, MaxBackupLimit);
+    summary_->SetLabel(wxString::Format(wxS("云端共 %zu 份备份（本机时间，最新在前；保留上限：%d 份）"), names_.size(), limit));
+    UpdateButtons();
+}
+void BackupManagerDialog::UpdateButtons() {
+    const bool busy = pending_.valid();
+    const bool has_sel = list_->GetSelection() != wxNOT_FOUND && !names_.empty();
+    const int limit = std::clamp(settings_.max_backups, 1, MaxBackupLimit);
+    list_->Enable(!busy);
+    restore_btn_->Enable(!busy && has_sel);
+    delete_btn_->Enable(!busy && has_sel);
+    prune_btn_->Enable(!busy && static_cast<int>(names_.size()) > limit);
+    close_btn_->SetLabel(busy ? wxS("取消删除") : wxS("关闭"));
+}
+void BackupManagerDialog::StartDelete(std::vector<std::string> targets, const wxString& progress_text) {
+    try {
+        auto client = std::make_shared<WebDavClient>(settings_);
+        pending_ = std::async(std::launch::async, [client, targets = std::move(targets)]() mutable {
+            DeleteOutcome outcome;
+            for (const auto& name : targets) {
+                try {
+                    client->Delete(name);
+                    outcome.deleted.push_back(name);
+                } catch (const std::exception& error) {
+                    if (outcome.error.empty()) outcome.error = error.what();
+                    break;
+                }
+            }
+            return outcome;
+        });
+        client_ = std::move(client);
+        closing_ = false;
+        status_->SetLabel(progress_text);
+        UpdateButtons();
+        timer_.Start(80);
+    } catch (const std::exception& error) {
+        status_->SetLabel(wxS("操作失败：") + wxString::FromUTF8(error.what()));
+    }
+}
+void BackupManagerDialog::PollDelete(wxTimerEvent&) {
+    if (!pending_.valid() || pending_.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) return;
+    const auto outcome = pending_.get();
+    timer_.Stop();
+    client_.reset();
+    if (closing_) { EndModal(wxID_CANCEL); return; }
+    const int previous_sel = list_->GetSelection();
+    if (!outcome.deleted.empty()) {
+        std::erase_if(names_, [&](const std::string& item) {
+            return std::find(outcome.deleted.begin(), outcome.deleted.end(), item) != outcome.deleted.end();
+        });
+    }
+    RefreshList(previous_sel == wxNOT_FOUND ? 0 : previous_sel);
+    if (!outcome.error.empty()) {
+        status_->SetLabel(wxString::Format(wxS("已删除 %zu 份，部分操作未完成：%s"),
+            outcome.deleted.size(), wxString::FromUTF8(outcome.error)));
+    } else {
+        status_->SetLabel(wxString::Format(wxS("已成功删除 %zu 份旧备份。"), outcome.deleted.size()));
+    }
+}
+void BackupManagerDialog::CancelOrClose() {
+    if (!pending_.valid()) { EndModal(wxID_CANCEL); return; }
+    closing_ = true;
+    client_->Cancel();
+    status_->SetLabel(wxS("正在取消删除，请稍候…"));
 }
 
 UpdateDialog::UpdateDialog(wxWindow* parent)

@@ -6,6 +6,8 @@
 
 namespace maple {
 inline constexpr std::size_t MaxFileBytes = 32 * 1024 * 1024;
+inline constexpr int DefaultMaxBackups = 10;
+inline constexpr int MaxBackupLimit = 100;
 enum class AuthMethod { Password, PrivateKey };
 enum class SessionProtocol { Ssh, Serial };
 struct Credential {
@@ -41,6 +43,7 @@ struct WebDavSettings {
     std::string username;
     std::string password;
     std::string directory = "MapleSSH";
+    int max_backups = DefaultMaxBackups;
 };
 struct QuickCommand {
     std::string id;
