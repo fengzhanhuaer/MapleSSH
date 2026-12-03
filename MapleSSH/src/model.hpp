@@ -32,6 +32,9 @@ struct Session {
     std::string parity = "none";
     std::string stop_bits = "1";
     std::string flow_control = "none";
+    bool serial_auto_login = false;
+    std::string serial_username;
+    std::string serial_password;
 };
 struct WebDavSettings {
     std::string url;

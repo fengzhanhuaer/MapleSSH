@@ -31,6 +31,35 @@ std::string ParseHexInput(std::string_view hex_text);
 std::string FormatHexDump(std::string_view bytes);
 std::string ApplyLineTimestamps(std::string_view chunk, bool& at_line_start, std::string_view timestamp_prefix);
 
+struct SerialAutoLoginAction {
+    std::string send_bytes;
+    std::string status_notice;
+};
+
+class SerialAutoLogin final {
+public:
+    void Configure(bool enabled, std::string username, std::string password);
+    void Reset();
+    void SetEnabled(bool enabled);
+    bool Enabled() const { return enabled_; }
+    SerialAutoLoginAction OnOutput(std::string_view chunk, std::uint64_t now_ms);
+    SerialAutoLoginAction OnTick(std::uint64_t now_ms);
+
+private:
+    enum class Stage { WatchingLogin, WaitingPassword, Cooldown };
+    bool enabled_ = false;
+    bool paused_on_failure_ = false;
+    bool woke_sent_ = false;
+    bool saw_any_output_ = false;
+    std::string username_;
+    std::string password_;
+    std::string tail_;
+    Stage stage_ = Stage::WatchingLogin;
+    std::uint64_t opened_at_ms_ = 0;
+    std::uint64_t stage_at_ms_ = 0;
+    int consecutive_failures_ = 0;
+};
+
 class SerialClient final {
 public:
     explicit SerialClient(Session session);

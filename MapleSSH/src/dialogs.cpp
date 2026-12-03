@@ -234,6 +234,25 @@ SessionDialog::SessionDialog(wxWindow* parent, Session initial, Vault vault)
     flow_control_->Append(wxS("XON/XOFF (软件流控)"));
     flow_control_->SetSelection(result_.flow_control == "rtscts" ? 1 : result_.flow_control == "dtrdsr" ? 2 : result_.flow_control == "xonxoff" ? 3 : 0);
     ser_grid->Add(flow_control_, 1, wxEXPAND);
+
+    ser_grid->Add(new wxStaticText(serial_panel_, wxID_ANY, wxS("自动登录")), 0, wxALIGN_CENTER_VERTICAL);
+    serial_auto_login_ = new wxCheckBox(serial_panel_, wxID_ANY, wxS("检测到 login: / Password: 时自动输入用户名和密码"));
+    serial_auto_login_->SetValue(result_.serial_auto_login);
+    ser_grid->Add(serial_auto_login_, 1, wxALIGN_CENTER_VERTICAL);
+
+    serial_username_ = Field(serial_panel_, ser_grid, wxS("登录用户名"), result_.serial_username);
+    serial_username_->SetHint(wxS("例如 root"));
+    serial_password_ = Field(serial_panel_, ser_grid, wxS("登录密码"), result_.serial_password, wxTE_PASSWORD);
+    serial_password_->SetHint(wxS("可留空（无密码开发板）"));
+
+    auto sync_serial_login = [this] {
+        const bool en = serial_auto_login_->GetValue();
+        serial_username_->Enable(en);
+        serial_password_->Enable(en);
+    };
+    sync_serial_login();
+    serial_auto_login_->Bind(wxEVT_CHECKBOX, [sync_serial_login](wxCommandEvent&) { sync_serial_login(); });
+
     serial_panel_->SetSizer(ser_grid);
     layout->Add(serial_panel_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
 
@@ -326,6 +345,9 @@ void SessionDialog::Accept(wxCommandEvent&) {
             updated.stop_bits = stop_table[std::clamp(stop_bits_->GetSelection(), 0, 2)];
             constexpr const char* flow_table[4] = {"none", "rtscts", "dtrdsr", "xonxoff"};
             updated.flow_control = flow_table[std::clamp(flow_control_->GetSelection(), 0, 3)];
+            updated.serial_auto_login = serial_auto_login_->GetValue();
+            updated.serial_username = Text(serial_username_);
+            updated.serial_password = Text(serial_password_);
             updated.host.clear();
             updated.credential_id.clear();
             ValidateSessions({updated});

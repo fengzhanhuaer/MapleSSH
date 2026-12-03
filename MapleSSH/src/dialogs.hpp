@@ -67,6 +67,9 @@ private:
     wxChoice* parity_ = nullptr;
     wxChoice* stop_bits_ = nullptr;
     wxChoice* flow_control_ = nullptr;
+    wxCheckBox* serial_auto_login_ = nullptr;
+    wxTextCtrl* serial_username_ = nullptr;
+    wxTextCtrl* serial_password_ = nullptr;
     wxStaticText* hint_ = nullptr;
     void RefreshCredentials(const std::string& selected);
     void RefreshSerialPorts(const std::string& preferred = {});

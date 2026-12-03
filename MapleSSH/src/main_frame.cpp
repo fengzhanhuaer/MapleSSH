@@ -606,6 +606,11 @@ void MainFrame::ConnectTab(Tab& tab, const Session& session) {
     auto* target = &tab;
     if (session.protocol == SessionProtocol::Serial) {
         tab.client.reset();
+        tab.auto_login.Configure(session.serial_auto_login, session.serial_username, session.serial_password);
+        if (tab.serial_auto_login_cb) {
+            tab.serial_auto_login_cb->Enable(!session.serial_username.empty());
+            tab.serial_auto_login_cb->SetValue(tab.auto_login.Enabled());
+        }
         tab.serial_client = std::make_unique<SerialClient>(session);
         auto* serial = tab.serial_client.get();
         tab.terminal->SetSender([this, target, serial](std::string text) {
@@ -845,6 +850,12 @@ void MainFrame::BuildTabWorkbench(Tab& tab) {
         add_chk(wxS("HEX显示"), false, [target](bool v) { target->serial_hex_display = v; });
         add_chk(wxS("时间戳"), false, [target](bool v) { target->serial_timestamps = v; });
         add_chk(wxS("回显"), false, [target](bool v) { target->serial_local_echo = v; });
+        tab.serial_auto_login_cb = add_chk(wxS("自动登录"), tab.session.serial_auto_login && !tab.session.serial_username.empty(),
+            [target](bool v) { target->auto_login.SetEnabled(v); });
+        tab.serial_auto_login_cb->Enable(!tab.session.serial_username.empty());
+        tab.serial_auto_login_cb->SetToolTip(tab.session.serial_username.empty()
+            ? wxS("在“编辑会话”中填写串口用户名后可启用自动登录")
+            : wxS("检测到 login: / Password: 时自动登录（支持重启后自动重登）"));
         add_chk("DTR", true, [target](bool v) { if (target->serial_client) target->serial_client->SetDtr(v); });
         add_chk("RTS", true, [target](bool v) { if (target->serial_client) target->serial_client->SetRts(v); });
 
@@ -1338,6 +1349,8 @@ void MainFrame::Poll(wxTimerEvent&) {
     for (auto& tab : tabs_) {
         if (tab->IsSerial()) {
             if (tab->serial_client) {
+                const auto now_ms = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count());
                 for (const auto& event : tab->serial_client->Drain()) {
                     if (event.kind == SerialEventKind::Output) {
                         if (tab->serial_hex_display) {
@@ -1348,6 +1361,11 @@ void MainFrame::Poll(wxTimerEvent&) {
                         } else {
                             tab->terminal->Feed(event.text);
                         }
+                        if (tab->serial_client->Connected()) {
+                            const auto action = tab->auto_login.OnOutput(event.text, now_ms);
+                            if (!action.send_bytes.empty()) tab->serial_client->Send(action.send_bytes);
+                            if (!action.status_notice.empty()) SetStatusText(wxString::FromUTF8(action.status_notice), 0);
+                        }
                     } else {
                         const auto page = notebook_->GetPageIndex(tab->page);
                         if (page != wxNOT_FOUND) {
@@ -1357,6 +1375,11 @@ void MainFrame::Poll(wxTimerEvent&) {
                         SetStatusText(wxString::FromUTF8(tab->session.name + "：" + event.text), 0);
                         connection_changed = true;
                     }
+                }
+                if (tab->serial_client->Connected()) {
+                    const auto tick_action = tab->auto_login.OnTick(now_ms);
+                    if (!tick_action.send_bytes.empty()) tab->serial_client->Send(tick_action.send_bytes);
+                    if (!tick_action.status_notice.empty()) SetStatusText(wxString::FromUTF8(tick_action.status_notice), 0);
                 }
                 if (tab->serial_stats) {
                     const auto rx = tab->serial_client->RxBytes();

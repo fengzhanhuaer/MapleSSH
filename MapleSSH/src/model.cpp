@@ -53,7 +53,10 @@ Json CatalogJson(const Vault& vault, std::string_view type) {
                 {"data_bits", session.data_bits},
                 {"parity", session.parity},
                 {"stop_bits", session.stop_bits},
-                {"flow_control", session.flow_control}
+                {"flow_control", session.flow_control},
+                {"auto_login", session.serial_auto_login},
+                {"username", session.serial_username},
+                {"password", session.serial_password}
             });
         } else {
             sessions.push_back({{"id", session.id}, {"name", session.name}, {"group", session.group}, {"host", session.host},
@@ -102,7 +105,12 @@ Vault ReadCatalog(const Json& object, std::string_view type, bool local) {
     for (const auto& entry : sessions) {
         Session session;
         if (!legacy && entry.is_object() && entry.contains("protocol") && entry.at("protocol") == "serial") {
-            ExactFields(entry, {"id", "name", "group", "protocol", "serial_port", "baud_rate", "data_bits", "parity", "stop_bits", "flow_control"});
+            const bool has_login_fields = entry.contains("auto_login") || entry.contains("username") || entry.contains("password");
+            if (has_login_fields) {
+                ExactFields(entry, {"id", "name", "group", "protocol", "serial_port", "baud_rate", "data_bits", "parity", "stop_bits", "flow_control", "auto_login", "username", "password"});
+            } else {
+                ExactFields(entry, {"id", "name", "group", "protocol", "serial_port", "baud_rate", "data_bits", "parity", "stop_bits", "flow_control"});
+            }
             session.protocol = SessionProtocol::Serial;
             session.id = entry.at("id").get<std::string>();
             session.name = entry.at("name").get<std::string>();
@@ -119,6 +127,12 @@ Vault ReadCatalog(const Json& object, std::string_view type, bool local) {
             session.parity = entry.at("parity").get<std::string>();
             session.stop_bits = entry.at("stop_bits").get<std::string>();
             session.flow_control = entry.at("flow_control").get<std::string>();
+            if (has_login_fields) {
+                if (!entry.at("auto_login").is_boolean()) throw std::runtime_error("串口自动登录开关格式无效");
+                session.serial_auto_login = entry.at("auto_login").get<bool>();
+                session.serial_username = entry.at("username").get<std::string>();
+                session.serial_password = entry.at("password").get<std::string>();
+            }
             vault.sessions.push_back(std::move(session));
             continue;
         }
@@ -173,6 +187,12 @@ void ValidateSessions(const std::vector<Session>& sessions) {
                 throw std::runtime_error("不支持的串口停止位设置");
             if (session.flow_control != "none" && session.flow_control != "rtscts" && session.flow_control != "dtrdsr" && session.flow_control != "xonxoff")
                 throw std::runtime_error("不支持的串口流控设置");
+            CheckString(session.serial_username, 256, session.serial_auto_login);
+            CheckString(session.serial_password, 4096);
+            if (session.serial_username.find_first_of("\r\n") != std::string::npos ||
+                session.serial_password.find_first_of("\r\n") != std::string::npos) {
+                throw std::runtime_error("串口自动登录用户名或密码不能包含换行符");
+            }
         } else {
             CheckString(session.host, 1024, true); CheckString(session.credential_id, 128, true);
             if (std::any_of(session.host.begin(), session.host.end(), [](unsigned char character) { return character <= 32 || character == 127; }))

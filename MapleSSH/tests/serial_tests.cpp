@@ -53,6 +53,9 @@ int main() {
         s.parity = "none";
         s.stop_bits = "1";
         s.flow_control = "xonxoff";
+        s.serial_auto_login = true;
+        s.serial_username = "root";
+        s.serial_password = "dev-password";
         vault.sessions.push_back(s);
         vault.webdav = {"https://example.test/dav/", "u", "p", "MapleSSH"};
 
@@ -61,7 +64,32 @@ int main() {
         Require(restored_vault.sessions[0].protocol == SessionProtocol::Serial, "protocol preserved");
         Require(restored_vault.sessions[0].serial_port == "COM20" && restored_vault.sessions[0].baud_rate == 1500000, "serial params preserved");
         Require(restored_vault.sessions[0].flow_control == "xonxoff", "flow control preserved");
+        Require(restored_vault.sessions[0].serial_auto_login && restored_vault.sessions[0].serial_username == "root" && restored_vault.sessions[0].serial_password == "dev-password", "serial auto login preserved");
         Require(FormatSerialSummary(restored_vault.sessions[0]) == "COM20 · 1500000 8N1", "serial summary format");
+
+        // SerialAutoLogin state machine tests
+        SerialAutoLogin al;
+        al.Configure(true, "root", "secret123");
+        Require(al.OnTick(1000).send_bytes.empty(), "no immediate wake on open");
+        Require(al.OnTick(1350).send_bytes == "\r", "gentle Enter wake after 300ms silence");
+        Require(al.OnTick(2000).send_bytes.empty(), "wake sent only once");
+        // Ignore "Last login: ..."
+        Require(al.OnOutput("Last login: Thu Dec  3 10:50:12 on ttyFIQ0\r\n", 2100).send_bytes.empty(), "Last login ignored");
+        // Match real board prompt "dgri login: "
+        const auto u_act = al.OnOutput("\r\ndgri login: ", 2200);
+        Require(u_act.send_bytes == "root\r", "username sent on dgri login:");
+        // Match Password prompt
+        const auto p_act = al.OnOutput("root\r\nPassword: ", 2500);
+        Require(p_act.send_bytes == "secret123\r", "password sent on Password:");
+        // Do not trigger on sudo password later without a preceding login: prompt
+        Require(al.OnOutput("root@dgri:~# sudo ls\r\n[sudo] password for root: ", 6000).send_bytes.empty(), "sudo password not auto-sent");
+        // Board reboots later -> auto login triggers again
+        Require(al.OnOutput("\r\ndgri login: ", 20000).send_bytes == "root\r", "re-login after reboot");
+        // Consecutive failures pause auto login to avoid infinite loop
+        Require(al.OnOutput("Login incorrect\r\ndgri login: ", 21000).send_bytes.empty(), "first failure recorded");
+        const auto stop_act = al.OnOutput("Login incorrect\r\n", 22000);
+        Require(!stop_act.status_notice.empty(), "second failure pauses auto login with notice");
+        Require(al.OnOutput("dgri login: ", 30000).send_bytes.empty(), "paused after consecutive failures");
 
         const auto restored_backup = ParseBackup(SerializeBackup(vault));
         Require(restored_backup.sessions.size() == 1 && restored_backup.sessions[0].serial_port == "COM20", "serial backup roundtrip");

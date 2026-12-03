@@ -63,6 +63,8 @@ private:
         int serial_auto_ms = 1000;
         std::chrono::steady_clock::time_point next_auto_send{};
         wxStaticText* serial_stats = nullptr;
+        wxCheckBox* serial_auto_login_cb = nullptr;
+        SerialAutoLogin auto_login;
         std::uint64_t last_rx_shown = UINT64_MAX;
         std::uint64_t last_tx_shown = UINT64_MAX;
 

@@ -251,6 +251,159 @@ std::string ApplyLineTimestamps(std::string_view chunk, bool& at_line_start, std
     return out;
 }
 
+namespace {
+std::string StripAnsiForPrompt(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    bool in_esc = false;
+    bool in_csi = false;
+    for (unsigned char c : input) {
+        if (in_csi) {
+            if (c >= 0x40 && c <= 0x7E) { in_csi = false; in_esc = false; }
+            continue;
+        }
+        if (in_esc) {
+            if (c == '[') { in_csi = true; continue; }
+            in_esc = false;
+            continue;
+        }
+        if (c == 0x1B) { in_esc = true; continue; }
+        if (c == '\r' || c == '\n' || c == '\t' || (c >= 32 && c < 127)) {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+std::string LowerAsciiCopy(std::string_view s) {
+    std::string r(s);
+    std::transform(r.begin(), r.end(), r.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return r;
+}
+
+std::string LastPromptLineLower(std::string_view tail) {
+    const auto pos = tail.find_last_of("\r\n");
+    auto line = (pos == std::string_view::npos) ? tail : tail.substr(pos + 1);
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+    return LowerAsciiCopy(line);
+}
+} // namespace
+
+void SerialAutoLogin::Configure(bool enabled, std::string username, std::string password) {
+    enabled_ = enabled && !username.empty();
+    username_ = std::move(username);
+    password_ = std::move(password);
+    Reset();
+}
+
+void SerialAutoLogin::Reset() {
+    tail_.clear();
+    stage_ = Stage::WatchingLogin;
+    opened_at_ms_ = 0;
+    stage_at_ms_ = 0;
+    woke_sent_ = false;
+    saw_any_output_ = false;
+    paused_on_failure_ = false;
+    consecutive_failures_ = 0;
+}
+
+void SerialAutoLogin::SetEnabled(bool enabled) {
+    enabled_ = enabled && !username_.empty();
+    if (enabled_) {
+        paused_on_failure_ = false;
+        consecutive_failures_ = 0;
+        stage_ = Stage::WatchingLogin;
+    }
+}
+
+SerialAutoLoginAction SerialAutoLogin::OnTick(std::uint64_t now_ms) {
+    if (!enabled_ || paused_on_failure_ || username_.empty()) return {};
+    if (opened_at_ms_ == 0) opened_at_ms_ = now_ms;
+    // If board is already sitting silently at login prompt when COM opens, send one gentle Enter to wake getty.
+    if (!saw_any_output_ && !woke_sent_ && now_ms >= opened_at_ms_ + 300) {
+        woke_sent_ = true;
+        return {"\r", {}};
+    }
+    if (stage_ == Stage::WaitingPassword && now_ms >= stage_at_ms_ + 12000) {
+        stage_ = Stage::WatchingLogin;
+    } else if (stage_ == Stage::Cooldown && now_ms >= stage_at_ms_ + 2500) {
+        stage_ = Stage::WatchingLogin;
+    }
+    return {};
+}
+
+SerialAutoLoginAction SerialAutoLogin::OnOutput(std::string_view chunk, std::uint64_t now_ms) {
+    if (chunk.empty()) return {};
+    saw_any_output_ = true;
+    if (opened_at_ms_ == 0) opened_at_ms_ = now_ms;
+    if (!enabled_ || paused_on_failure_ || username_.empty()) return {};
+
+    tail_ += StripAnsiForPrompt(chunk);
+    if (tail_.size() > 512) tail_.erase(0, tail_.size() - 512);
+
+    const auto lower_all = LowerAsciiCopy(tail_);
+    if (lower_all.find("login incorrect") != std::string::npos ||
+        lower_all.find("authentication failure") != std::string::npos) {
+        ++consecutive_failures_;
+        tail_.clear();
+        stage_ = Stage::WatchingLogin;
+        if (consecutive_failures_ >= 2) {
+            paused_on_failure_ = true;
+            return {{}, "串口自动登录失败（用户名或密码错误），已暂停本次自动登录"};
+        }
+        return {};
+    }
+
+    if (stage_ == Stage::Cooldown) {
+        if (now_ms >= stage_at_ms_ + 2500) stage_ = Stage::WatchingLogin;
+        else return {};
+    }
+
+    const auto line = LastPromptLineLower(tail_);
+    if (line.empty()) return {};
+
+    const bool is_shell_prompt =
+        (line.ends_with("#") || line.ends_with("$")) &&
+        line.find("login:") == std::string::npos &&
+        line.find("password:") == std::string::npos;
+    if (is_shell_prompt) {
+        consecutive_failures_ = 0;
+        if (stage_ == Stage::WaitingPassword && now_ms >= stage_at_ms_ + 200) {
+            stage_ = Stage::WatchingLogin;
+            return {};
+        }
+    }
+
+    if (stage_ == Stage::WaitingPassword) {
+        if (line.ends_with("password:")) {
+            tail_.clear();
+            stage_ = Stage::Cooldown;
+            stage_at_ms_ = now_ms;
+            return {password_ + "\r", "串口自动登录：已发送密码"};
+        }
+        // If board had no password and went straight to a shell prompt, or re-prompted login after timeout
+        if (now_ms >= stage_at_ms_ + 12000) {
+            stage_ = Stage::WatchingLogin;
+        } else {
+            return {};
+        }
+    }
+
+    // WatchingLogin: match "dgri login:", "login:", "username:" while excluding "last login:"
+    const bool is_login_prompt =
+        ((line == "login:" || line.ends_with(" login:")) && !line.starts_with("last login:") && line.find("last login:") == std::string::npos) ||
+        line == "username:" || line.ends_with(" username:");
+    if (is_login_prompt) {
+        tail_.clear();
+        stage_ = Stage::WaitingPassword;
+        stage_at_ms_ = now_ms;
+        return {username_ + "\r", "串口自动登录：已发送用户名 " + username_};
+    }
+
+    return {};
+}
+
 SerialClient::SerialClient(Session session) : session_(std::move(session)) {
     wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 }
