@@ -3,6 +3,7 @@
 #include "storage.hpp"
 #include "host_keys.hpp"
 #include "ssh_client.hpp"
+#include "serial_client.hpp"
 #include "terminal.hpp"
 #include "mcp_server.hpp"
 #include "file_browser.hpp"
@@ -10,10 +11,13 @@
 #include "webdav.hpp"
 #include <wx/wx.h>
 #include <wx/aui/auibook.h>
+#include <wx/choice.h>
+#include <wx/spinctrl.h>
 #include <wx/treectrl.h>
 #include <wx/scrolwin.h>
 #include <wx/splitter.h>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <filesystem>
 #include <functional>
@@ -46,6 +50,38 @@ private:
         int history_cursor = -1;
         bool last_online_icon = false;
         std::unique_ptr<SshClient> client;
+        std::unique_ptr<SerialClient> serial_client;
+
+        // Serial debug options
+        bool serial_hex_display = false;
+        bool serial_timestamps = false;
+        bool serial_local_echo = false;
+        bool serial_hex_send = false;
+        bool serial_auto_send = false;
+        bool serial_at_line_start = true;
+        int serial_line_ending = 0; // 0=\r\n, 1=\n, 2=\r, 3=none
+        int serial_auto_ms = 1000;
+        std::chrono::steady_clock::time_point next_auto_send{};
+        wxStaticText* serial_stats = nullptr;
+        std::uint64_t last_rx_shown = UINT64_MAX;
+        std::uint64_t last_tx_shown = UINT64_MAX;
+
+        bool IsSerial() const { return session.protocol == SessionProtocol::Serial; }
+        bool IsConnected() const {
+            return IsSerial() ? (serial_client && serial_client->Connected()) : (client && client->Connected());
+        }
+        bool SendBytes(std::string bytes) {
+            return IsSerial() ? (serial_client && serial_client->Send(std::move(bytes)))
+                              : (client && client->Send(std::move(bytes)));
+        }
+        std::string OutputSnapshot(std::size_t max_bytes) const {
+            if (IsSerial()) return serial_client ? serial_client->OutputSnapshot(max_bytes) : std::string{};
+            return client ? client->OutputSnapshot(max_bytes) : std::string{};
+        }
+        void StopConnection() {
+            if (serial_client) serial_client->Stop();
+            if (client) client->Stop();
+        }
     };
     enum class JobKind { Save, Backup, List, Download };
     struct Job {
@@ -83,7 +119,7 @@ private:
     std::string McpFiles(std::string_view tool, std::string_view arguments);
     void CancelMcpApprovals();
     std::string SelectedId() const;
-    void Edit(bool create);
+    void Edit(bool create, SessionProtocol default_protocol = SessionProtocol::Ssh);
     void Delete();
     void TreeMenu(wxTreeEvent& event);
     void RenameSelectedGroup();
@@ -95,6 +131,7 @@ private:
     void EditQuickCommand(const std::string& id, const std::string& initial = {});
     void DeleteQuickCommand(const std::string& id);
     bool ExecuteCommands(Tab& tab, std::string_view text, bool confirm_multiline);
+    void SaveSerialLog(Tab& tab);
     Tab* ActiveTab();
     void Settings();
     void Backup();

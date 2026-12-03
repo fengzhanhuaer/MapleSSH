@@ -189,6 +189,16 @@ void TerminalPanel::ScrollToBottom() {
     }
 }
 
+void TerminalPanel::Clear() {
+    history_.clear();
+    history_cells_ = 0;
+    scroll_offset_ = 0;
+    has_selection_ = false;
+    vterm_screen_reset(screen_, 1);
+    ConfigurePalette(vterm_obtain_state(terminal_));
+    Refresh(false);
+}
+
 void TerminalPanel::Recalculate() {
     pad_x_ = FromDIP(8);
     pad_y_ = FromDIP(6);

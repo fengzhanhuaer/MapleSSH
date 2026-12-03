@@ -33,7 +33,7 @@ std::string MainFrame::McpFiles(std::string_view tool, std::string_view argument
         }
         const auto session_id = args.at("session_id").get<std::string>();
         const auto found = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto& tab) { return tab->session.id == session_id; });
-        if (found == tabs_.end() || !(*found)->client->Connected()) throw std::runtime_error("请先打开并连接指定 SSH 会话");
+        if (found == tabs_.end() || !(*found)->client || !(*found)->client->Connected()) throw std::runtime_error("请先打开并连接指定 SSH 会话");
         auto client = (*found)->client->Files();
         const auto remote = name == "list_directory" ? args.value("path", std::string(".")) : args.at("remote_path").get<std::string>();
         ValidateRemotePath(remote);
@@ -84,7 +84,7 @@ std::string MainFrame::McpFiles(std::string_view tool, std::string_view argument
                 if (!allowed || !mcp_accepting_) job.state = "cancelled";
                 else {
                     const auto current = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto& tab) { return tab->session.id == job.session_id; });
-                    if (current == tabs_.end() || !(*current)->client->Connected() || (*current)->client->Files() != job.client) throw std::runtime_error("会话已断开或重连，请重新申请本次传输");
+                    if (current == tabs_.end() || !(*current)->client || !(*current)->client->Connected() || (*current)->client->Files() != job.client) throw std::runtime_error("会话已断开或重连，请重新申请本次传输");
                     job.backend_id = job.client->Submit(operation, remote, local, overwrite); job.state = "running";
                 }
             } catch (const std::exception& error) { job.state = "failed"; job.error = error.what(); }

@@ -25,6 +25,68 @@ wxBitmap RenderIcon(UiIcon icon, int px_size) {
     };
 
     switch (icon) {
+        case UiIcon::MapleLogo: {
+            const double m = s / 256.0;
+            const double pad = 12.0 * m;
+            const double w = s - 2.0 * pad;
+            const double rad = 54.0 * m;
+            gc->SetPen(gc->CreatePen(wxGraphicsPenInfo(wxColour(112, 151, 186, 150)).Width(std::max(0.7, 1.8 * m))));
+            gc->SetBrush(gc->CreateLinearGradientBrush(pad, pad, s - pad, s - pad,
+                wxColour(36, 56, 78), wxColour(12, 24, 39)));
+            gc->DrawRoundedRectangle(pad, pad, w, w, rad);
+
+            gc->PushState();
+            gc->Translate(128.0 * m, 130.0 * m);
+            // Leaf tip at the upper left, stem at the lower right.
+            gc->Rotate(-45.0 * 3.14159265358979323846 / 180.0);
+            gc->Scale(0.95, 0.95);
+            gc->Translate(-128.0 * m, -128.0 * m);
+
+            constexpr double pts[][2] = {
+                {128, 26}, {144, 70}, {161, 59}, {153, 103}, {187, 79}, {191, 100},
+                {218, 102}, {197, 130}, {208, 144}, {167, 160}, {175, 177}, {136, 171},
+                {136, 211}, {133, 222}, {122, 222}, {120, 217}, {122, 171},
+                {81, 177}, {89, 160}, {48, 144}, {59, 130}, {38, 102},
+                {65, 100}, {69, 79}, {103, 103}, {95, 59}, {112, 70}
+            };
+            auto leaf = gc->CreatePath();
+            leaf.MoveToPoint(pts[0][0] * m, pts[0][1] * m);
+            for (std::size_t i = 1; i < std::size(pts); ++i) {
+                leaf.AddLineToPoint(pts[i][0] * m, pts[i][1] * m);
+            }
+            leaf.CloseSubpath();
+            gc->SetPen(*wxTRANSPARENT_PEN);
+
+            gc->PushState();
+            gc->Translate(0.0, 4.0 * m);
+            gc->SetBrush(wxBrush(wxColour(2, 8, 18, 72)));
+            gc->FillPath(leaf);
+            gc->PopState();
+
+            wxGraphicsGradientStops warmth(wxColour(255, 184, 83), wxColour(218, 56, 66));
+            warmth.Add(wxColour(255, 119, 51), 0.48f);
+            gc->SetBrush(gc->CreateLinearGradientBrush(84.0 * m, 28.0 * m, 158.0 * m, 216.0 * m, warmth));
+            gc->FillPath(leaf);
+
+            if (px_size >= 32) {
+                // A translucent facet gives the leaf depth without cluttering its silhouette.
+                auto facet = gc->CreatePath();
+                facet.MoveToPoint(128.0 * m, 26.0 * m);
+                facet.AddLineToPoint(128.0 * m, 170.0 * m);
+                facet.AddLineToPoint(81.0 * m, 177.0 * m);
+                facet.AddLineToPoint(116.0 * m, 148.0 * m);
+                facet.CloseSubpath();
+                gc->SetBrush(wxBrush(wxColour(255, 230, 181, 28)));
+                gc->FillPath(facet);
+                gc->SetPen(gc->CreatePen(wxGraphicsPenInfo(wxColour(255, 238, 205, 120))
+                    .Width(std::max(0.65, 2.2 * m)).Cap(wxCAP_ROUND)));
+                gc->StrokeLine(128.0 * m, 191.0 * m, 128.0 * m, 68.0 * m);
+                gc->StrokeLine(128.0 * m, 151.0 * m, 181.0 * m, 113.0 * m);
+                gc->StrokeLine(128.0 * m, 151.0 * m, 75.0 * m, 113.0 * m);
+            }
+            gc->PopState();
+            break;
+        }
         case UiIcon::Plus: {
             gc->SetPen(*wxTRANSPARENT_PEN);
             gc->SetBrush(gc->CreateBrush(wxBrush(AccentBlueSoft())));
@@ -179,6 +241,24 @@ wxBitmap RenderIcon(UiIcon icon, int px_size) {
             gc->SetPen(*wxTRANSPARENT_PEN);
             gc->SetBrush(gc->CreateBrush(wxBrush(online ? AccentGreen() : wxColour(148, 163, 184))));
             gc->DrawEllipse(10.5 * u, 10.0 * u, 3.6 * u, 3.6 * u);
+            break;
+        }
+        case UiIcon::SerialIdle:
+        case UiIcon::SerialOnline: {
+            const bool online = icon == UiIcon::SerialOnline;
+            const wxColour frame = online ? wxColour(37, 99, 235) : wxColour(100, 116, 139);
+            stroke(frame, 1.4);
+            gc->SetBrush(gc->CreateBrush(wxBrush(online ? wxColour(239, 246, 255) : wxColour(248, 250, 252))));
+            gc->DrawRoundedRectangle(2.0 * u, 4.0 * u, 12.0 * u, 8.0 * u, 2.0 * u);
+            // Serial DB9-style pins
+            gc->SetPen(*wxTRANSPARENT_PEN);
+            gc->SetBrush(gc->CreateBrush(wxBrush(frame)));
+            for (int p = 0; p < 4; ++p) gc->DrawEllipse((4.0 + p * 2.4) * u, 6.0 * u, 1.4 * u, 1.4 * u);
+            for (int p = 0; p < 3; ++p) gc->DrawEllipse((5.2 + p * 2.4) * u, 8.8 * u, 1.4 * u, 1.4 * u);
+            if (online) {
+                gc->SetBrush(gc->CreateBrush(wxBrush(AccentGreen())));
+                gc->DrawEllipse(11.0 * u, 10.5 * u, 3.8 * u, 3.8 * u);
+            }
             break;
         }
         case UiIcon::FileGeneric:

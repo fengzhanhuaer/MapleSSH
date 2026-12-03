@@ -32,6 +32,7 @@ inline wxColour CmdInputBg()    { return wxColour(24, 40, 56); }
 inline wxColour CmdBorder()     { return wxColour(42, 64, 85); }
 
 enum class UiIcon {
+    MapleLogo,
     Plus,
     Edit,
     Connect,
@@ -47,6 +48,8 @@ enum class UiIcon {
     FolderYellow,
     ServerIdle,
     ServerOnline,
+    SerialIdle,
+    SerialOnline,
     FileGeneric,
     FileCode,
     FileLink,

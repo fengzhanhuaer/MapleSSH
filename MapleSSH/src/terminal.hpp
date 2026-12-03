@@ -20,6 +20,7 @@ public:
     void Copy();
     void Paste();
     void ScrollToBottom();
+    void Clear();
     int Rows() const { return rows_; }
     int Columns() const { return columns_; }
 private:

@@ -7,6 +7,7 @@
 namespace maple {
 inline constexpr std::size_t MaxFileBytes = 32 * 1024 * 1024;
 enum class AuthMethod { Password, PrivateKey };
+enum class SessionProtocol { Ssh, Serial };
 struct Credential {
     std::string id;
     std::string name;
@@ -24,6 +25,13 @@ struct Session {
     std::uint16_t port = 22;
     std::string credential_id;
     int timeout_seconds = 15;
+    SessionProtocol protocol = SessionProtocol::Ssh;
+    std::string serial_port;
+    std::uint32_t baud_rate = 115200;
+    std::uint8_t data_bits = 8;
+    std::string parity = "none";
+    std::string stop_bits = "1";
+    std::string flow_control = "none";
 };
 struct WebDavSettings {
     std::string url;

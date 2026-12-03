@@ -52,13 +52,25 @@ public:
 private:
     Session result_;
     Vault vault_;
-    wxTextCtrl* name_;
-    wxComboBox* group_;
-    wxTextCtrl* host_;
-    wxSpinCtrl* port_;
-    wxChoice* credential_;
-    wxSpinCtrl* timeout_;
+    wxChoice* protocol_ = nullptr;
+    wxTextCtrl* name_ = nullptr;
+    wxComboBox* group_ = nullptr;
+    wxPanel* ssh_panel_ = nullptr;
+    wxTextCtrl* host_ = nullptr;
+    wxSpinCtrl* port_ = nullptr;
+    wxChoice* credential_ = nullptr;
+    wxSpinCtrl* timeout_ = nullptr;
+    wxPanel* serial_panel_ = nullptr;
+    wxComboBox* serial_port_ = nullptr;
+    wxComboBox* baud_rate_ = nullptr;
+    wxChoice* data_bits_ = nullptr;
+    wxChoice* parity_ = nullptr;
+    wxChoice* stop_bits_ = nullptr;
+    wxChoice* flow_control_ = nullptr;
+    wxStaticText* hint_ = nullptr;
     void RefreshCredentials(const std::string& selected);
+    void RefreshSerialPorts(const std::string& preferred = {});
+    void UpdateProtocolLayout();
     void Accept(wxCommandEvent& event);
 };
 class WebDavDialog : public wxDialog {

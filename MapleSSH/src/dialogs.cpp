@@ -1,6 +1,7 @@
 #include "dialogs.hpp"
 #include "crypto.hpp"
 #include "monitor_client.hpp"
+#include "serial_client.hpp"
 #include "storage.hpp"
 #include "ui_theme.hpp"
 #include "webdav.hpp"
@@ -131,10 +132,21 @@ void CredentialManagerDialog::Edit(bool create) {
     RefreshList(credential.id);
 }
 SessionDialog::SessionDialog(wxWindow* parent, Session initial, Vault vault)
-    : wxDialog(parent, wxID_ANY, initial.id.empty() ? wxS("新增 SSH 会话") : wxS("编辑 SSH 会话"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER), result_(std::move(initial)), vault_(std::move(vault)) {
-    auto* layout = new wxBoxSizer(wxVERTICAL); auto* grid = new wxFlexGridSizer(2, 8, 12); grid->AddGrowableCol(1);
-    name_ = Field(this, grid, wxS("会话名称"), result_.name);
-    grid->Add(new wxStaticText(this, wxID_ANY, wxS("分组")), 0, wxALIGN_CENTER_VERTICAL);
+    : wxDialog(parent, wxID_ANY, initial.id.empty() ? wxS("新增会话") : wxS("编辑会话"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+      result_(std::move(initial)), vault_(std::move(vault)) {
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+
+    auto* common_grid = new wxFlexGridSizer(2, 8, 12);
+    common_grid->AddGrowableCol(1);
+    common_grid->Add(new wxStaticText(this, wxID_ANY, wxS("连接类型")), 0, wxALIGN_CENTER_VERTICAL);
+    protocol_ = new wxChoice(this, wxID_ANY);
+    protocol_->Append(wxS("SSH 远程主机"));
+    protocol_->Append(wxS("串口调试 (Serial / COM)"));
+    protocol_->SetSelection(result_.protocol == SessionProtocol::Serial ? 1 : 0);
+    common_grid->Add(protocol_, 1, wxEXPAND);
+
+    name_ = Field(this, common_grid, wxS("会话名称"), result_.name);
+    common_grid->Add(new wxStaticText(this, wxID_ANY, wxS("分组")), 0, wxALIGN_CENTER_VERTICAL);
     wxArrayString groups;
     for (const auto& session : vault_.sessions) {
         const auto group = wxString::FromUTF8(session.group);
@@ -143,19 +155,104 @@ SessionDialog::SessionDialog(wxWindow* parent, Session initial, Vault vault)
     groups.Sort();
     group_ = new wxComboBox(this, wxID_ANY, wxString::FromUTF8(result_.group), wxDefaultPosition, wxDefaultSize, groups, wxCB_DROPDOWN);
     group_->SetHint(wxS("选择已有分组或输入新名称，留空为未分组"));
-    grid->Add(group_, 1, wxEXPAND);
-    host_ = Field(this, grid, wxS("IP / 域名"), result_.host);
-    grid->Add(new wxStaticText(this, wxID_ANY, wxS("端口")), 0, wxALIGN_CENTER_VERTICAL);
-    port_ = new wxSpinCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 1, 65535, result_.port); grid->Add(port_, 1, wxEXPAND);
-    grid->Add(new wxStaticText(this, wxID_ANY, wxS("登录凭据")), 0, wxALIGN_CENTER_VERTICAL);
-    auto* credentials = new wxBoxSizer(wxHORIZONTAL); credential_ = new wxChoice(this, wxID_ANY);
-    credentials->Add(credential_, 1, wxEXPAND | wxRIGHT, 8); auto* manage = new wxButton(this, wxID_ANY, wxS("管理凭据…")); credentials->Add(manage); grid->Add(credentials, 1, wxEXPAND);
-    grid->Add(new wxStaticText(this, wxID_ANY, wxS("连接超时（秒）")), 0, wxALIGN_CENTER_VERTICAL);
-    timeout_ = new wxSpinCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 1, 300, result_.timeout_seconds); grid->Add(timeout_, 1, wxEXPAND);
-    layout->Add(grid, 1, wxEXPAND | wxALL, 16);
-    layout->Add(new wxStaticText(this, wxID_ANY, wxS("选择已有凭据即可复用用户名、密码或私钥，无需为每台主机重复填写。")), 0, wxLEFT | wxRIGHT | wxBOTTOM, 16);
-    layout->Add(CreateSeparatedButtonSizer(wxOK | wxCANCEL), 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 16);
-    SetSizerAndFit(layout); SetMinSize(wxSize(680, 330)); RefreshCredentials(result_.credential_id);
+    common_grid->Add(group_, 1, wxEXPAND);
+    layout->Add(common_grid, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+
+    // SSH fields panel
+    ssh_panel_ = new wxPanel(this);
+    auto* ssh_grid = new wxFlexGridSizer(2, 8, 12);
+    ssh_grid->AddGrowableCol(1);
+    host_ = Field(ssh_panel_, ssh_grid, wxS("IP / 域名"), result_.host);
+    ssh_grid->Add(new wxStaticText(ssh_panel_, wxID_ANY, wxS("端口")), 0, wxALIGN_CENTER_VERTICAL);
+    port_ = new wxSpinCtrl(ssh_panel_, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 1, 65535, result_.port);
+    ssh_grid->Add(port_, 1, wxEXPAND);
+    ssh_grid->Add(new wxStaticText(ssh_panel_, wxID_ANY, wxS("登录凭据")), 0, wxALIGN_CENTER_VERTICAL);
+    auto* credentials = new wxBoxSizer(wxHORIZONTAL);
+    credential_ = new wxChoice(ssh_panel_, wxID_ANY);
+    credentials->Add(credential_, 1, wxEXPAND | wxRIGHT, 8);
+    auto* manage = new wxButton(ssh_panel_, wxID_ANY, wxS("管理凭据…"));
+    credentials->Add(manage);
+    ssh_grid->Add(credentials, 1, wxEXPAND);
+    ssh_grid->Add(new wxStaticText(ssh_panel_, wxID_ANY, wxS("连接超时（秒）")), 0, wxALIGN_CENTER_VERTICAL);
+    timeout_ = new wxSpinCtrl(ssh_panel_, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxSP_ARROW_KEYS, 1, 300, result_.timeout_seconds);
+    ssh_grid->Add(timeout_, 1, wxEXPAND);
+    ssh_panel_->SetSizer(ssh_grid);
+    layout->Add(ssh_panel_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+
+    // Serial fields panel
+    serial_panel_ = new wxPanel(this);
+    auto* ser_grid = new wxFlexGridSizer(2, 8, 12);
+    ser_grid->AddGrowableCol(1);
+    ser_grid->Add(new wxStaticText(serial_panel_, wxID_ANY, wxS("串口号 (COM)")), 0, wxALIGN_CENTER_VERTICAL);
+    auto* port_row = new wxBoxSizer(wxHORIZONTAL);
+    serial_port_ = new wxComboBox(serial_panel_, wxID_ANY, wxString::FromUTF8(result_.serial_port), wxDefaultPosition, wxDefaultSize, {}, wxCB_DROPDOWN);
+    serial_port_->SetHint(wxS("选择已检测串口或直接输入（如 COM20）"));
+    port_row->Add(serial_port_, 1, wxEXPAND | wxRIGHT, 8);
+    auto* scan_btn = new wxButton(serial_panel_, wxID_ANY, wxS("扫描串口"));
+    scan_btn->SetBitmap(theme::IconBundle(theme::UiIcon::Refresh, 14));
+    port_row->Add(scan_btn, 0);
+    ser_grid->Add(port_row, 1, wxEXPAND);
+
+    ser_grid->Add(new wxStaticText(serial_panel_, wxID_ANY, wxS("波特率")), 0, wxALIGN_CENTER_VERTICAL);
+    wxArrayString bauds;
+    for (const char* b : {"110", "300", "600", "1200", "2400", "4800", "9600", "14400", "19200", "38400", "57600", "115200", "230400", "460800", "921600", "1500000", "2000000"}) {
+        bauds.Add(b);
+    }
+    baud_rate_ = new wxComboBox(serial_panel_, wxID_ANY, wxString::Format("%u", result_.baud_rate), wxDefaultPosition, wxDefaultSize, bauds, wxCB_DROPDOWN);
+    ser_grid->Add(baud_rate_, 1, wxEXPAND);
+
+    ser_grid->Add(new wxStaticText(serial_panel_, wxID_ANY, wxS("数据位 / 校验 / 停止位")), 0, wxALIGN_CENTER_VERTICAL);
+    auto* frame_row = new wxBoxSizer(wxHORIZONTAL);
+    data_bits_ = new wxChoice(serial_panel_, wxID_ANY);
+    for (const char* db : {"8", "7", "6", "5"}) data_bits_->Append(db);
+    data_bits_->SetSelection(result_.data_bits == 7 ? 1 : result_.data_bits == 6 ? 2 : result_.data_bits == 5 ? 3 : 0);
+
+    parity_ = new wxChoice(serial_panel_, wxID_ANY);
+    parity_->Append(wxS("无校验 (N)"));
+    parity_->Append(wxS("奇校验 (O)"));
+    parity_->Append(wxS("偶校验 (E)"));
+    parity_->Append(wxS("标记 (M)"));
+    parity_->Append(wxS("空格 (S)"));
+    parity_->SetSelection(result_.parity == "odd" ? 1 : result_.parity == "even" ? 2 : result_.parity == "mark" ? 3 : result_.parity == "space" ? 4 : 0);
+
+    stop_bits_ = new wxChoice(serial_panel_, wxID_ANY);
+    stop_bits_->Append("1");
+    stop_bits_->Append("1.5");
+    stop_bits_->Append("2");
+    stop_bits_->SetSelection(result_.stop_bits == "1.5" ? 1 : result_.stop_bits == "2" ? 2 : 0);
+
+    frame_row->Add(data_bits_, 1, wxRIGHT, 6);
+    frame_row->Add(parity_, 2, wxRIGHT, 6);
+    frame_row->Add(stop_bits_, 1);
+    ser_grid->Add(frame_row, 1, wxEXPAND);
+
+    ser_grid->Add(new wxStaticText(serial_panel_, wxID_ANY, wxS("流量控制")), 0, wxALIGN_CENTER_VERTICAL);
+    flow_control_ = new wxChoice(serial_panel_, wxID_ANY);
+    flow_control_->Append(wxS("无 (None)"));
+    flow_control_->Append(wxS("RTS/CTS (硬件流控)"));
+    flow_control_->Append(wxS("DTR/DSR (硬件流控)"));
+    flow_control_->Append(wxS("XON/XOFF (软件流控)"));
+    flow_control_->SetSelection(result_.flow_control == "rtscts" ? 1 : result_.flow_control == "dtrdsr" ? 2 : result_.flow_control == "xonxoff" ? 3 : 0);
+    ser_grid->Add(flow_control_, 1, wxEXPAND);
+    serial_panel_->SetSizer(ser_grid);
+    layout->Add(serial_panel_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+
+    hint_ = new wxStaticText(this, wxID_ANY, wxEmptyString);
+    hint_->SetForegroundColour(theme::TextSecondary());
+    layout->Add(hint_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+    layout->AddStretchSpacer();
+    layout->Add(CreateSeparatedButtonSizer(wxOK | wxCANCEL), 0, wxEXPAND | wxALL, 16);
+
+    SetSizerAndFit(layout);
+    SetMinSize(FromDIP(wxSize(640, 390)));
+    RefreshCredentials(result_.credential_id);
+    RefreshSerialPorts(result_.serial_port);
+    UpdateProtocolLayout();
+
+    protocol_->Bind(wxEVT_CHOICE, [this](wxCommandEvent&) { UpdateProtocolLayout(); });
+    scan_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        RefreshSerialPorts(ExtractSerialPortName(serial_port_->GetValue().ToStdString(wxConvUTF8)));
+    });
     manage->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
         const auto selected = credential_->GetSelection();
         const auto previous = selected == wxNOT_FOUND ? std::string{} : vault_.credentials.at(selected).id;
@@ -164,6 +261,7 @@ SessionDialog::SessionDialog(wxWindow* parent, Session initial, Vault vault)
     });
     Bind(wxEVT_BUTTON, &SessionDialog::Accept, this, wxID_OK);
 }
+
 void SessionDialog::RefreshCredentials(const std::string& selected) {
     credential_->Clear();
     for (const auto& credential : vault_.credentials) {
@@ -172,15 +270,81 @@ void SessionDialog::RefreshCredentials(const std::string& selected) {
     }
     if (credential_->GetSelection() == wxNOT_FOUND && credential_->GetCount()) credential_->SetSelection(0);
 }
+
+void SessionDialog::RefreshSerialPorts(const std::string& preferred) {
+    serial_port_->Clear();
+    const auto ports = EnumerateSerialPorts();
+    int match_idx = wxNOT_FOUND;
+    for (std::size_t i = 0; i < ports.size(); ++i) {
+        serial_port_->Append(wxString::FromUTF8(ports[i].DisplayLabel()));
+        if (!preferred.empty() && _stricmp(ports[i].port_name.c_str(), preferred.c_str()) == 0) {
+            match_idx = static_cast<int>(i);
+        }
+    }
+    if (match_idx != wxNOT_FOUND) {
+        serial_port_->SetSelection(match_idx);
+    } else if (!preferred.empty()) {
+        serial_port_->SetValue(wxString::FromUTF8(preferred));
+    } else if (!ports.empty()) {
+        serial_port_->SetSelection(0);
+    }
+}
+
+void SessionDialog::UpdateProtocolLayout() {
+    const bool is_serial = (protocol_->GetSelection() == 1);
+    ssh_panel_->Show(!is_serial);
+    serial_panel_->Show(is_serial);
+    hint_->SetLabel(is_serial
+        ? wxS("串口会话直接连接本机 COM 端口（支持 COM10+、1500000 等高速波特率及 HEX / 时间戳 / DTR / RTS / Break 调试），无需登录凭据。")
+        : wxS("选择已有凭据即可复用用户名、密码或私钥，无需为每台主机重复填写。"));
+    Layout();
+    Fit();
+}
+
 void SessionDialog::Accept(wxCommandEvent&) {
     try {
-        auto updated = result_; if (updated.id.empty()) updated.id = RandomId();
-        updated.name = Text(name_); updated.group = group_->GetValue().ToStdString(wxConvUTF8); updated.host = Text(host_);
-        updated.port = static_cast<std::uint16_t>(port_->GetValue()); updated.timeout_seconds = timeout_->GetValue();
-        const auto selected = credential_->GetSelection(); if (selected == wxNOT_FOUND) throw std::runtime_error("请先在“管理凭据”中新增凭据，再选择登录凭据");
-        updated.credential_id = vault_.credentials.at(selected).id; ValidateSessions({updated}); FindCredential(vault_, updated.credential_id);
-        result_ = std::move(updated); EndModal(wxID_OK);
-    } catch (const std::exception& error) { wxMessageBox(wxString::FromUTF8(error.what()), wxS("会话参数无效"), wxOK | wxICON_WARNING, this); }
+        auto updated = result_;
+        if (updated.id.empty()) updated.id = RandomId();
+        updated.name = Text(name_);
+        updated.group = group_->GetValue().ToStdString(wxConvUTF8);
+        if (protocol_->GetSelection() == 1) {
+            updated.protocol = SessionProtocol::Serial;
+            updated.serial_port = ExtractSerialPortName(serial_port_->GetValue().ToStdString(wxConvUTF8));
+            if (updated.name.empty() && !updated.serial_port.empty()) {
+                updated.name = updated.serial_port;
+            }
+            unsigned long baud = 0;
+            if (!baud_rate_->GetValue().Trim(true).Trim(false).ToULong(&baud) || baud < 110 || baud > 4000000) {
+                throw std::runtime_error("请输入有效的串口波特率（110–4000000，例如 115200 或 1500000）");
+            }
+            updated.baud_rate = static_cast<std::uint32_t>(baud);
+            constexpr std::uint8_t db_table[4] = {8, 7, 6, 5};
+            updated.data_bits = db_table[std::clamp(data_bits_->GetSelection(), 0, 3)];
+            constexpr const char* par_table[5] = {"none", "odd", "even", "mark", "space"};
+            updated.parity = par_table[std::clamp(parity_->GetSelection(), 0, 4)];
+            constexpr const char* stop_table[3] = {"1", "1.5", "2"};
+            updated.stop_bits = stop_table[std::clamp(stop_bits_->GetSelection(), 0, 2)];
+            constexpr const char* flow_table[4] = {"none", "rtscts", "dtrdsr", "xonxoff"};
+            updated.flow_control = flow_table[std::clamp(flow_control_->GetSelection(), 0, 3)];
+            updated.host.clear();
+            updated.credential_id.clear();
+            ValidateSessions({updated});
+        } else {
+            updated.protocol = SessionProtocol::Ssh;
+            updated.host = Text(host_);
+            updated.port = static_cast<std::uint16_t>(port_->GetValue());
+            updated.timeout_seconds = timeout_->GetValue();
+            const auto selected = credential_->GetSelection();
+            if (selected == wxNOT_FOUND) throw std::runtime_error("请先在“管理凭据”中新增凭据，再选择登录凭据");
+            updated.credential_id = vault_.credentials.at(selected).id;
+            ValidateSessions({updated});
+            FindCredential(vault_, updated.credential_id);
+        }
+        result_ = std::move(updated);
+        EndModal(wxID_OK);
+    } catch (const std::exception& error) {
+        wxMessageBox(wxString::FromUTF8(error.what()), wxS("会话参数无效"), wxOK | wxICON_WARNING, this);
+    }
 }
 WebDavDialog::WebDavDialog(wxWindow* parent, WebDavSettings initial)
     : wxDialog(parent, wxID_ANY, wxS("WebDAV 手动备份设置"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER), result_(std::move(initial)), test_timer_(this) {

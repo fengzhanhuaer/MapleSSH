@@ -41,9 +41,25 @@ bool SameCredential(const Credential& first, const Credential& second) {
 Json CatalogJson(const Vault& vault, std::string_view type) {
     ValidateCatalog(vault);
     auto sessions = Json::array(); auto credentials = Json::array();
-    for (const auto& session : vault.sessions)
-        sessions.push_back({{"id", session.id}, {"name", session.name}, {"group", session.group}, {"host", session.host},
-            {"port", session.port}, {"credential_id", session.credential_id}, {"timeout_seconds", session.timeout_seconds}});
+    for (const auto& session : vault.sessions) {
+        if (session.protocol == SessionProtocol::Serial) {
+            sessions.push_back({
+                {"id", session.id},
+                {"name", session.name},
+                {"group", session.group},
+                {"protocol", "serial"},
+                {"serial_port", session.serial_port},
+                {"baud_rate", session.baud_rate},
+                {"data_bits", session.data_bits},
+                {"parity", session.parity},
+                {"stop_bits", session.stop_bits},
+                {"flow_control", session.flow_control}
+            });
+        } else {
+            sessions.push_back({{"id", session.id}, {"name", session.name}, {"group", session.group}, {"host", session.host},
+                {"port", session.port}, {"credential_id", session.credential_id}, {"timeout_seconds", session.timeout_seconds}});
+        }
+    }
     for (const auto& credential : vault.credentials) credentials.push_back(CredentialJson(credential));
     auto commands = Json::array();
     for (const auto& command : vault.quick_commands) commands.push_back({{"id", command.id}, {"name", command.name}, {"command", command.command}});
@@ -84,9 +100,31 @@ Vault ReadCatalog(const Json& object, std::string_view type, bool local) {
     const auto& sessions = object.at("sessions");
     if (!sessions.is_array() || sessions.size() > 1000) throw std::runtime_error("会话列表无效或超过 1000 条");
     for (const auto& entry : sessions) {
+        Session session;
+        if (!legacy && entry.is_object() && entry.contains("protocol") && entry.at("protocol") == "serial") {
+            ExactFields(entry, {"id", "name", "group", "protocol", "serial_port", "baud_rate", "data_bits", "parity", "stop_bits", "flow_control"});
+            session.protocol = SessionProtocol::Serial;
+            session.id = entry.at("id").get<std::string>();
+            session.name = entry.at("name").get<std::string>();
+            session.group = entry.at("group").get<std::string>();
+            session.serial_port = entry.at("serial_port").get<std::string>();
+            if (!entry.at("baud_rate").is_number_integer()) throw std::runtime_error("串口波特率无效");
+            const auto baud = entry.at("baud_rate").get<std::int64_t>();
+            if (baud < 110 || baud > 4000000) throw std::runtime_error("串口波特率须为 110–4000000");
+            session.baud_rate = static_cast<std::uint32_t>(baud);
+            if (!entry.at("data_bits").is_number_integer()) throw std::runtime_error("串口数据位无效");
+            const auto bits = entry.at("data_bits").get<std::int64_t>();
+            if (bits < 5 || bits > 8) throw std::runtime_error("串口数据位须为 5–8");
+            session.data_bits = static_cast<std::uint8_t>(bits);
+            session.parity = entry.at("parity").get<std::string>();
+            session.stop_bits = entry.at("stop_bits").get<std::string>();
+            session.flow_control = entry.at("flow_control").get<std::string>();
+            vault.sessions.push_back(std::move(session));
+            continue;
+        }
         if (legacy) ExactFields(entry, {"id", "name", "group", "host", "port", "username", "auth", "password", "private_key", "passphrase", "timeout_seconds"});
         else ExactFields(entry, {"id", "name", "group", "host", "port", "credential_id", "timeout_seconds"});
-        Session session;
+        session.protocol = SessionProtocol::Ssh;
         session.id = entry.at("id").get<std::string>(); session.name = entry.at("name").get<std::string>();
         session.group = entry.at("group").get<std::string>(); session.host = entry.at("host").get<std::string>();
         if (!entry.at("port").is_number_integer()) throw std::runtime_error("端口须为 1–65535");
@@ -123,10 +161,24 @@ void ValidateSessions(const std::vector<Session>& sessions) {
     std::set<std::string> identifiers;
     for (const auto& session : sessions) {
         CheckString(session.id, 128, true); CheckString(session.name, 256, true); CheckString(session.group, 256);
-        CheckString(session.host, 1024, true); CheckString(session.credential_id, 128, true);
-        if (std::any_of(session.host.begin(), session.host.end(), [](unsigned char character) { return character <= 32 || character == 127; }))
-            throw std::runtime_error("主机地址不能包含空白或控制字符");
-        if (!session.port || session.timeout_seconds < 1 || session.timeout_seconds > 300) throw std::runtime_error("连接参数无效");
+        if (session.protocol == SessionProtocol::Serial) {
+            CheckString(session.serial_port, 64, true);
+            if (std::any_of(session.serial_port.begin(), session.serial_port.end(), [](unsigned char c) { return c <= 32 || c == 127 || c == '\\' || c == '/'; }))
+                throw std::runtime_error("串口名称无效（例如 COM3）");
+            if (session.baud_rate < 110 || session.baud_rate > 4000000) throw std::runtime_error("串口波特率须为 110–4000000");
+            if (session.data_bits < 5 || session.data_bits > 8) throw std::runtime_error("串口数据位须为 5–8");
+            if (session.parity != "none" && session.parity != "odd" && session.parity != "even" && session.parity != "mark" && session.parity != "space")
+                throw std::runtime_error("不支持的串口校验位设置");
+            if (session.stop_bits != "1" && session.stop_bits != "1.5" && session.stop_bits != "2")
+                throw std::runtime_error("不支持的串口停止位设置");
+            if (session.flow_control != "none" && session.flow_control != "rtscts" && session.flow_control != "dtrdsr" && session.flow_control != "xonxoff")
+                throw std::runtime_error("不支持的串口流控设置");
+        } else {
+            CheckString(session.host, 1024, true); CheckString(session.credential_id, 128, true);
+            if (std::any_of(session.host.begin(), session.host.end(), [](unsigned char character) { return character <= 32 || character == 127; }))
+                throw std::runtime_error("主机地址不能包含空白或控制字符");
+            if (!session.port || session.timeout_seconds < 1 || session.timeout_seconds > 300) throw std::runtime_error("连接参数无效");
+        }
         if (!identifiers.insert(session.id).second) throw std::runtime_error("会话标识重复");
     }
 }
@@ -148,7 +200,9 @@ const Credential& FindCredential(const Vault& vault, std::string_view id) {
 void ValidateCatalog(const Vault& vault) {
     ValidateSessions(vault.sessions); ValidateCredentials(vault.credentials);
     ValidateQuickCommands(vault.quick_commands);
-    for (const auto& session : vault.sessions) FindCredential(vault, session.credential_id);
+    for (const auto& session : vault.sessions) {
+        if (session.protocol == SessionProtocol::Ssh) FindCredential(vault, session.credential_id);
+    }
 }
 void ValidateQuickCommands(const std::vector<QuickCommand>& commands) {
     if (commands.size() > 200) throw std::runtime_error("最多支持 200 条快捷命令");

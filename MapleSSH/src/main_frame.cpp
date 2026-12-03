@@ -3,16 +3,21 @@
 #include "backup_labels.hpp"
 #include "command_input.hpp"
 #include "file_paths.hpp"
+#include "monitor_client.hpp"
 #include "ui_theme.hpp"
 #include "updater.hpp"
 #include <wx/aboutdlg.h>
 #include <wx/choicdlg.h>
 #include <wx/dc.h>
+#include <wx/filedlg.h>
 #include <wx/imaglist.h>
 #include <wx/textdlg.h>
 #include <wx/wrapsizer.h>
+#include <windows.h>
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <fstream>
 #include <map>
 #include <nlohmann/json.hpp>
 
@@ -20,6 +25,7 @@ namespace maple {
 namespace {
 enum {
     IdNew = wxID_HIGHEST + 1,
+    IdNewSerial,
     IdEdit,
     IdDelete,
     IdConnect,
@@ -72,6 +78,32 @@ bool ContainsCaseInsensitive(std::string_view haystack, std::string_view needle)
     };
     return lower(haystack).find(lower(needle)) != std::string::npos;
 }
+
+std::string CurrentTimestampPrefix() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char buf[32]{};
+    std::snprintf(buf, sizeof(buf), "[%02u:%02u:%02u.%03u] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    return buf;
+}
+
+std::string PrepareSerialTextPayload(std::string_view text, int line_ending_mode) {
+    const char* eol = line_ending_mode == 0 ? "\r\n" : line_ending_mode == 1 ? "\n" : line_ending_mode == 2 ? "\r" : "";
+    std::string out;
+    out.reserve(text.size() + 4);
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r') {
+            if (i + 1 < text.size() && text[i + 1] == '\n') ++i;
+            out += (*eol ? eol : "\r\n");
+        } else if (text[i] == '\n') {
+            out += (*eol ? eol : "\n");
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    if (*eol) out += eol;
+    return out;
+}
 } // namespace
 
 MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::filesystem::path)> on_relaunch)
@@ -79,16 +111,18 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
       storage_(std::move(storage)), vault_(std::move(vault)),
       keys_(storage_.Directory() / "known_hosts"), on_relaunch_(std::move(on_relaunch)), timer_(this) {
     SetMinSize(wxSize(920, 580));
+    SetIcons(wxIconBundle("IDI_APPICON", nullptr));
     SetBackgroundColour(theme::ChromeBg());
 
     auto* menus = new wxMenuBar;
     auto* sessions = new wxMenu;
-    sessions->Append(IdNew, wxS("新增会话\tCtrl+N"));
+    sessions->Append(IdNew, wxS("新增 SSH 会话\tCtrl+N"));
+    sessions->Append(IdNewSerial, wxS("新增串口会话 (COM)…\tCtrl+Shift+S"));
     sessions->Append(IdEdit, wxS("编辑会话"));
     sessions->Append(IdDelete, wxS("删除会话"));
     sessions->AppendSeparator();
-    sessions->Append(IdConnect, wxS("连接\tCtrl+Enter"));
-    sessions->Append(IdDisconnect, wxS("断开当前连接"));
+    sessions->Append(IdConnect, wxS("连接 / 打开\tCtrl+Enter"));
+    sessions->Append(IdDisconnect, wxS("断开 / 关闭当前连接"));
     sessions->Append(IdReconnect, wxS("重新连接"));
     sessions->AppendSeparator();
     sessions->Append(IdCredentials, wxS("凭据管理…"));
@@ -105,7 +139,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     auto* view = new wxMenu;
     view->AppendCheckItem(IdToggleSidebar, wxS("会话栏\tCtrl+Shift+L"));
     view->Check(IdToggleSidebar, true);
-    view->AppendCheckItem(IdToggleFiles, wxS("底部工作区（文件 / 监控 / Docker）\tCtrl+Shift+F"));
+    view->AppendCheckItem(IdToggleFiles, wxS("底部工作区（文件 / 监控 / 快捷命令）\tCtrl+Shift+F"));
     view->Check(IdToggleFiles, true);
     view->AppendSeparator();
     view->AppendCheckItem(IdToggleMcp, wxS("MCP 服务\tCtrl+Shift+M"));
@@ -126,11 +160,12 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     auto* toolbar = CreateToolBar(wxTB_FLAT | wxTB_TEXT | wxTB_HORZ_TEXT);
     toolbar->SetBackgroundColour(theme::SurfaceBg());
     toolbar->SetToolBitmapSize(toolbar->FromDIP(wxSize(16, 16)));
-    toolbar->AddTool(IdNew, wxS("新增"), theme::IconBundle(theme::UiIcon::Plus, 16), wxS("新增 SSH 会话 (Ctrl+N)"));
+    toolbar->AddTool(IdNew, wxS("新增 SSH"), theme::IconBundle(theme::UiIcon::Plus, 16), wxS("新增 SSH 会话 (Ctrl+N)"));
+    toolbar->AddTool(IdNewSerial, wxS("串口"), theme::IconBundle(theme::UiIcon::SerialIdle, 16), wxS("新增串口调试会话 (Ctrl+Shift+S)"));
     toolbar->AddTool(IdEdit, wxS("编辑"), theme::IconBundle(theme::UiIcon::Edit, 16), wxS("编辑选中会话"));
     toolbar->AddTool(IdConnect, wxS("连接"), theme::IconBundle(theme::UiIcon::Connect, 16), wxS("连接选中会话 (Ctrl+Enter)"));
-    toolbar->AddTool(IdDisconnect, wxS("断开"), theme::IconBundle(theme::UiIcon::Disconnect, 16), wxS("断开当前终端连接"));
-    toolbar->AddTool(IdReconnect, wxS("重连"), theme::IconBundle(theme::UiIcon::Reconnect, 16), wxS("重新连接当前终端"));
+    toolbar->AddTool(IdDisconnect, wxS("断开"), theme::IconBundle(theme::UiIcon::Disconnect, 16), wxS("断开当前终端或关闭串口"));
+    toolbar->AddTool(IdReconnect, wxS("重连"), theme::IconBundle(theme::UiIcon::Reconnect, 16), wxS("重新连接当前终端或重新打开串口"));
     toolbar->AddTool(IdCredentials, wxS("凭据"), theme::IconBundle(theme::UiIcon::Key, 16), wxS("管理可复用的账号密码与私钥"));
     toolbar->AddSeparator();
     toolbar->AddTool(IdBackup, wxS("备份"), theme::IconBundle(theme::UiIcon::CloudUpload, 16), wxS("手动备份到 WebDAV"));
@@ -138,7 +173,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     toolbar->AddTool(IdSettings, wxS("WebDAV"), theme::IconBundle(theme::UiIcon::Settings, 16), wxS("WebDAV 连接设置"));
     toolbar->AddSeparator();
     toolbar->AddCheckTool(IdToggleSidebar, wxS("会话栏"), theme::IconBundle(theme::UiIcon::Sidebar, 16), wxBitmapBundle(), wxS("收起或展开左侧会话栏 (Ctrl+Shift+L)"));
-    toolbar->AddCheckTool(IdToggleFiles, wxS("工作区"), theme::IconBundle(theme::UiIcon::BottomPane, 16), wxBitmapBundle(), wxS("收起或展开底部文件与监控工作区 (Ctrl+Shift+F)"));
+    toolbar->AddCheckTool(IdToggleFiles, wxS("工作区"), theme::IconBundle(theme::UiIcon::BottomPane, 16), wxBitmapBundle(), wxS("收起或展开底部工作区 (Ctrl+Shift+F)"));
     toolbar->AddSeparator();
     toolbar->AddTool(IdCheckUpdates, wxS("检查更新"), theme::IconBundle(theme::UiIcon::Upgrade, 16), wxS("从 GitHub Releases 检查并原位升级新版本"));
     toolbar->Realize();
@@ -156,18 +191,18 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     auto* side_header = new wxPanel(sidebar_panel_);
     side_header->SetBackgroundColour(theme::HeaderBg());
     auto* sh_row = new wxBoxSizer(wxHORIZONTAL);
-    auto* sh_title = new wxStaticText(side_header, wxID_ANY, wxS("主机与会话"));
+    auto* sh_title = new wxStaticText(side_header, wxID_ANY, wxS("主机与串口"));
     sh_title->SetFont(wxFont(wxFontInfo(9).FaceName("Microsoft YaHei UI").Bold()));
     sh_title->SetForegroundColour(theme::TextPrimary());
     sh_row->Add(sh_title, 1, wxALIGN_CENTER_VERTICAL | wxLEFT, FromDIP(10));
     auto* quick_add = new wxButton(side_header, wxID_ANY, wxS("+ 新增"), wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT);
-    quick_add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Edit(true); });
+    quick_add->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { Edit(true, SessionProtocol::Ssh); });
     sh_row->Add(quick_add, 0, wxALIGN_CENTER_VERTICAL | wxALL, FromDIP(4));
     side_header->SetSizer(sh_row);
     side_sizer->Add(side_header, 0, wxEXPAND);
 
     search_box_ = new wxTextCtrl(sidebar_panel_, wxID_ANY);
-    search_box_->SetHint(wxS("搜索名称 / IP / 分组…"));
+    search_box_->SetHint(wxS("搜索名称 / IP / COM / 分组…"));
     search_box_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) {
         search_filter_ = search_box_->GetValue().ToStdString(wxConvUTF8);
         BuildTree();
@@ -177,8 +212,10 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     const int icon_px = FromDIP(16);
     auto* tree_icons = new wxImageList(icon_px, icon_px, true);
     tree_icons->Add(theme::RenderIcon(theme::UiIcon::FolderYellow, icon_px)); // 0 group
-    tree_icons->Add(theme::RenderIcon(theme::UiIcon::ServerIdle, icon_px));   // 1 idle
-    tree_icons->Add(theme::RenderIcon(theme::UiIcon::ServerOnline, icon_px)); // 2 connected
+    tree_icons->Add(theme::RenderIcon(theme::UiIcon::ServerIdle, icon_px));   // 1 SSH idle
+    tree_icons->Add(theme::RenderIcon(theme::UiIcon::ServerOnline, icon_px)); // 2 SSH connected
+    tree_icons->Add(theme::RenderIcon(theme::UiIcon::SerialIdle, icon_px));   // 3 Serial idle
+    tree_icons->Add(theme::RenderIcon(theme::UiIcon::SerialOnline, icon_px)); // 4 Serial open
 
     tree_ = new wxTreeCtrl(sidebar_panel_, wxID_ANY, wxDefaultPosition, wxDefaultSize,
         wxTR_HIDE_ROOT | wxTR_HAS_BUTTONS | wxTR_LINES_AT_ROOT | wxBORDER_NONE);
@@ -202,21 +239,24 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     card->SetBackgroundColour(theme::SurfaceBg());
     auto* card_layout = new wxBoxSizer(wxVERTICAL);
 
+    auto* logo = new wxStaticBitmap(card, wxID_ANY, theme::IconBundle(theme::UiIcon::MapleLogo, 64));
+    card_layout->Add(logo, 0, wxALIGN_CENTER | wxTOP, FromDIP(24));
+
     auto* title = new wxStaticText(card, wxID_ANY, wxString::FromUTF8("MapleSSH  v" + AppVersion()));
     title->SetFont(wxFont(wxFontInfo(24).FaceName("Microsoft YaHei UI").Bold()));
     title->SetForegroundColour(theme::TextPrimary());
-    card_layout->Add(title, 0, wxALIGN_CENTER | wxTOP, FromDIP(28));
+    card_layout->Add(title, 0, wxALIGN_CENTER | wxTOP, FromDIP(10));
 
-    auto* subtitle = new wxStaticText(card, wxID_ANY, wxS("轻量原生 Windows x64 一体化 SSH 运维工作台"));
+    auto* subtitle = new wxStaticText(card, wxID_ANY, wxS("轻量原生 Windows x64 SSH / 串口一体化运维调试工作台"));
     subtitle->SetFont(wxFont(wxFontInfo(11).FaceName("Microsoft YaHei UI")));
     subtitle->SetForegroundColour(theme::AccentBlue());
     card_layout->Add(subtitle, 0, wxALIGN_CENTER | wxTOP | wxBOTTOM, FromDIP(10));
 
     auto* description = new wxStaticText(card, wxID_ANY,
-        wxS("• 多标签深色交互终端（支持 UTF-8、256 色、划词快捷复制粘贴、底部命令历史输入栏）\n"
-            "• 双栏可视化 SFTP 文件管理器（远程目录树 + 文件大小 / 修改时间 / 权限 / 所有者排序）\n"
-            "• 实时远程服务器监控（CPU / 内存 / 交换 / 网卡流量曲线 / 文件系统磁盘 / Top 进程 / Docker 容器）\n"
-            "• 单文件绿色便携：配置保存在同目录 config/，支持 MapleStore WebDAV 备份与 GitHub 一键原位升级"));
+        wxS("• 多标签深色交互终端（支持 SSH 与本机 COM 串口调试，含 HEX 收发、时间戳、DTR/RTS/Break、定时发送与日志保存）\n"
+            "• 双栏可视化 SFTP 文件管理器（远程目录树、递归目录/文件上传下载、列头排序与终端 cd 跳转）\n"
+            "• 实时远程服务器监控（CPU / 内存 / 交换 / 网卡流量曲线 / 文件系统磁盘 / 可排序进程表 / Docker 容器）\n"
+            "• 单文件绿色便携：配置保存在同目录 config/，支持 WebDAV 手动备份与 GitHub SHA-256 校验一键升级"));
     description->SetFont(wxFont(wxFontInfo(10).FaceName("Microsoft YaHei UI")));
     description->SetForegroundColour(theme::TextSecondary());
     card_layout->Add(description, 0, wxALIGN_CENTER | wxLEFT | wxRIGHT, FromDIP(36));
@@ -232,8 +272,8 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
         quick_btns->Add(b, 0, wxALL, FromDIP(6));
     };
     add_start_btn(wxS("新增 SSH 会话"), theme::UiIcon::Plus, IdNew);
+    add_start_btn(wxS("新建串口调试"), theme::UiIcon::SerialIdle, IdNewSerial);
     add_start_btn(wxS("凭据管理"), theme::UiIcon::Key, IdCredentials);
-    add_start_btn(wxS("WebDAV 备份设置"), theme::UiIcon::Settings, IdSettings);
     add_start_btn(wxS("检查 GitHub 更新"), theme::UiIcon::Upgrade, IdCheckUpdates);
     card_layout->Add(quick_btns, 0, wxALIGN_CENTER | wxTOP | wxBOTTOM, FromDIP(24));
     card->SetSizer(card_layout);
@@ -241,9 +281,9 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     welcome_outer->Add(card, 0, wxALIGN_CENTER | wxALL, FromDIP(24));
     welcome_outer->AddStretchSpacer();
     welcome->SetSizer(welcome_outer);
-    notebook_->AddPage(welcome, wxS("开始"), true);
+    notebook_->AddPage(welcome, wxS("开始"), true, theme::IconBundle(theme::UiIcon::MapleLogo, 16));
 
-    sidebar_width_ = FromDIP(250);
+    sidebar_width_ = FromDIP(255);
     splitter->SetMinimumPaneSize(FromDIP(190));
     splitter->SetSashGravity(0.0);
     splitter->SplitVertically(sidebar_panel_, notebook_, sidebar_width_);
@@ -255,7 +295,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     CreateStatusBar(3);
     const int widths[]{-1, FromDIP(210), FromDIP(140)};
     SetStatusWidths(3, widths);
-    SetStatusText(wxS("就绪 · 双击左侧主机即可连接"), 0);
+    SetStatusText(wxS("就绪 · 双击左侧主机或串口即可连接"), 0);
     SetStatusText(wxS("手动 WebDAV 备份"), 1);
     SetStatusText(wxString::FromUTF8("版本 v" + AppVersion()), 2);
 
@@ -286,11 +326,12 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
         dialog.ShowModal();
     }, IdLicenses);
 
-    Bind(wxEVT_MENU, [this](wxCommandEvent&) { Edit(true); }, IdNew);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { Edit(true, SessionProtocol::Ssh); }, IdNew);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { Edit(true, SessionProtocol::Serial); }, IdNewSerial);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { Edit(false); }, IdEdit);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { Delete(); }, IdDelete);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { ConnectSelected(); }, IdConnect);
-    Bind(wxEVT_MENU, [this](wxCommandEvent&) { if (auto* tab = ActiveTab()) tab->client->Stop(); }, IdDisconnect);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { if (auto* tab = ActiveTab()) tab->StopConnection(); }, IdDisconnect);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) {
         if (job_) return;
         if (auto* tab = ActiveTab()) {
@@ -313,7 +354,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { wxFrame::Close(); }, wxID_EXIT);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) {
         wxMessageBox(wxString::FromUTF8("MapleSSH v" + AppVersion()) +
-            wxS("\nwxWidgets · libssh2 · libvterm · OpenSSL\n\n单文件绿色 SSH 终端、SFTP 文件管理与服务器/Docker 实时监控工作台。\n支持 GitHub Releases SHA-256 校验一键升级。\n第三方许可证已内嵌在程序资源 THIRD_PARTY_NOTICES 中。"),
+            wxS("\nwxWidgets · libssh2 · libvterm · OpenSSL · Win32 Serial\n\n单文件绿色 SSH 终端、串口调试器、SFTP 文件管理与服务器/Docker 实时监控工作台。\n支持 GitHub Releases SHA-256 校验一键升级。\n第三方许可证已内嵌在程序资源 THIRD_PARTY_NOTICES 中。"),
             wxS("关于 MapleSSH"), wxOK | wxICON_INFORMATION, this);
     }, wxID_ABOUT);
 
@@ -326,12 +367,8 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     });
 
     tree_->Bind(wxEVT_TREE_ITEM_ACTIVATED, [this](wxTreeEvent& ev) {
-        if (const auto* s = dynamic_cast<SessionItem*>(tree_->GetItemData(ev.GetItem()))) {
-            (void)s;
-            ConnectSelected();
-        } else {
-            ev.Skip();
-        }
+        if (dynamic_cast<SessionItem*>(tree_->GetItemData(ev.GetItem()))) ConnectSelected();
+        else ev.Skip();
     });
     tree_->Bind(wxEVT_TREE_ITEM_MENU, &MainFrame::TreeMenu, this);
 
@@ -341,7 +378,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
         if (found == tabs_.end()) { event.Veto(); return; }
         (*found)->terminal->SetSender({});
         (*found)->terminal->SetResize({});
-        (*found)->client->Stop();
+        (*found)->StopConnection();
         tabs_.erase(found);
         UpdateSessionIcons();
         event.Skip();
@@ -363,7 +400,7 @@ MainFrame::~MainFrame() {
     for (auto& tab : tabs_) {
         tab->terminal->SetSender({});
         tab->terminal->SetResize({});
-        tab->client->Stop();
+        tab->StopConnection();
     }
 }
 
@@ -380,9 +417,12 @@ void MainFrame::BuildTree() {
     std::map<std::string, wxTreeItemId> groups;
 
     for (const auto& session : vault_.sessions) {
+        const auto addr = session.protocol == SessionProtocol::Serial
+            ? (session.serial_port + " · " + std::to_string(session.baud_rate))
+            : session.host;
         if (!search_filter_.empty() &&
             !ContainsCaseInsensitive(session.name, search_filter_) &&
-            !ContainsCaseInsensitive(session.host, search_filter_) &&
+            !ContainsCaseInsensitive(addr, search_filter_) &&
             !ContainsCaseInsensitive(session.group, search_filter_)) {
             continue;
         }
@@ -392,10 +432,10 @@ void MainFrame::BuildTree() {
         }
         bool online = false;
         for (const auto& tab : tabs_) {
-            if (tab->session.id == session.id && tab->client && tab->client->Connected()) { online = true; break; }
+            if (tab->session.id == session.id && tab->IsConnected()) { online = true; break; }
         }
-        const int img = online ? 2 : 1;
-        const wxString label = wxString::FromUTF8(session.name + "  (" + session.host + ")");
+        const int img = session.protocol == SessionProtocol::Serial ? (online ? 4 : 3) : (online ? 2 : 1);
+        const wxString label = wxString::FromUTF8(session.name + "  (" + addr + ")");
         const auto item = tree_->AppendItem(groups[group], label, img, img, new SessionItem(session.id));
         session_tree_items_[session.id] = item;
         if (session.id == selected) tree_->SelectItem(item);
@@ -407,11 +447,13 @@ void MainFrame::BuildTree() {
 void MainFrame::UpdateSessionIcons() {
     for (const auto& [sid, item] : session_tree_items_) {
         if (!item.IsOk()) continue;
+        const auto s_it = std::find_if(vault_.sessions.begin(), vault_.sessions.end(), [&](const auto& s) { return s.id == sid; });
+        const bool is_serial = s_it != vault_.sessions.end() && s_it->protocol == SessionProtocol::Serial;
         bool online = false;
         for (const auto& tab : tabs_) {
-            if (tab->session.id == sid && tab->client && tab->client->Connected()) { online = true; break; }
+            if (tab->session.id == sid && tab->IsConnected()) { online = true; break; }
         }
-        const int want = online ? 2 : 1;
+        const int want = is_serial ? (online ? 4 : 3) : (online ? 2 : 1);
         if (tree_->GetItemImage(item) != want) {
             tree_->SetItemImage(item, want);
             tree_->SetItemImage(item, want, wxTreeItemIcon_Selected);
@@ -426,10 +468,11 @@ std::string MainFrame::SelectedId() const {
     return data ? data->id : std::string{};
 }
 
-void MainFrame::Edit(bool create) {
+void MainFrame::Edit(bool create, SessionProtocol default_protocol) {
     if (job_) return;
     Session initial;
     if (create) {
+        initial.protocol = default_protocol;
         const auto selected = tree_->GetSelection();
         if (selected.IsOk()) {
             if (const auto* group = dynamic_cast<GroupItem*>(tree_->GetItemData(selected))) initial.group = group->name;
@@ -458,12 +501,14 @@ void MainFrame::TreeMenu(wxTreeEvent& event) {
     tree_->SelectItem(event.GetItem());
     if (dynamic_cast<GroupItem*>(tree_->GetItemData(event.GetItem()))) {
         wxMenu menu;
-        menu.Append(IdNew, wxS("在此分组新增会话…"));
+        menu.Append(IdNew, wxS("在此分组新增 SSH 会话…"));
+        menu.Append(IdNewSerial, wxS("在此分组新增串口会话…"));
+        menu.AppendSeparator();
         menu.Append(IdRenameGroup, wxS("重命名分组…"));
         tree_->PopupMenu(&menu);
     } else if (dynamic_cast<SessionItem*>(tree_->GetItemData(event.GetItem()))) {
         wxMenu menu;
-        menu.Append(IdConnect, wxS("连接此主机"));
+        menu.Append(IdConnect, wxS("连接 / 打开"));
         menu.AppendSeparator();
         menu.Append(IdEdit, wxS("编辑会话…"));
         menu.Append(IdDelete, wxS("删除会话…"));
@@ -478,7 +523,7 @@ void MainFrame::RenameSelectedGroup() {
     const auto* group = dynamic_cast<GroupItem*>(tree_->GetItemData(selected));
     if (!group) return;
     const auto previous = group->name;
-    wxTextEntryDialog dialog(this, wxS("输入新的分组名称，该组中的主机会一起更新。"), wxS("重命名分组"), wxString::FromUTF8(previous));
+    wxTextEntryDialog dialog(this, wxS("输入新的分组名称，该组中的会话会一起更新。"), wxS("重命名分组"), wxString::FromUTF8(previous));
     if (dialog.ShowModal() != wxID_OK) return;
     try {
         auto name = dialog.GetValue();
@@ -510,7 +555,7 @@ void MainFrame::CheckForUpdates() {
     if (dialog.ShowModal() == wxID_OK && dialog.Upgraded()) {
         const wxString prompt = tabs_.empty()
             ? wxString::Format(wxS("MapleSSH v%s 已完成 SHA-256 校验与原位替换。\n是否立即重启程序以启用新版本？"), wxString::FromUTF8(dialog.UpgradedVersion()))
-            : wxString::Format(wxS("MapleSSH v%s 已完成 SHA-256 校验与原位替换。\n立即重启将断开当前已打开的 SSH 连接；选择“否”则下次启动时自动生效。\n是否立即重启？"), wxString::FromUTF8(dialog.UpgradedVersion()));
+            : wxString::Format(wxS("MapleSSH v%s 已完成 SHA-256 校验与原位替换。\n立即重启将断开当前已打开的连接；选择“否”则下次启动时自动生效。\n是否立即重启？"), wxString::FromUTF8(dialog.UpgradedVersion()));
         if (wxMessageBox(prompt, wxS("升级完成"), wxYES_NO | wxYES_DEFAULT | wxICON_INFORMATION, this) == wxYES) {
             relaunching_for_update_ = true;
             if (on_relaunch_) on_relaunch_(ExecutablePath());
@@ -536,14 +581,15 @@ void MainFrame::ConnectSelected() {
         const auto found = std::find_if(vault_.sessions.begin(), vault_.sessions.end(), [&id](const auto& session) { return session.id == id; });
         if (found == vault_.sessions.end()) return;
         if (tabs_.size() >= 16) throw std::runtime_error("最多同时打开 16 个终端标签");
-        FindCredential(vault_, found->credential_id);
+        if (found->protocol == SessionProtocol::Ssh) FindCredential(vault_, found->credential_id);
         auto tab = std::make_unique<Tab>();
         tab->session = *found;
         auto page = std::make_unique<wxPanel>(notebook_);
         tab->page = page.get();
         BuildTabWorkbench(*tab);
         ConnectTab(*tab, *found);
-        notebook_->AddPage(tab->page, wxString::FromUTF8(found->name), true, theme::IconBundle(theme::UiIcon::ServerIdle, 16));
+        const auto init_icon = found->protocol == SessionProtocol::Serial ? theme::UiIcon::SerialIdle : theme::UiIcon::ServerIdle;
+        notebook_->AddPage(tab->page, wxString::FromUTF8(found->name), true, theme::IconBundle(init_icon, 16));
         page.release();
         tabs_.push_back(std::move(tab));
         RefreshQuickCommands();
@@ -552,18 +598,39 @@ void MainFrame::ConnectSelected() {
 }
 
 void MainFrame::ConnectTab(Tab& tab, const Session& session) {
-    auto client = std::make_unique<SshClient>(session, FindCredential(vault_, session.credential_id));
-    if (tab.client) tab.client->Stop();
+    tab.StopConnection();
     tab.session = session;
-    tab.client = std::move(client);
-    auto* connection = tab.client.get();
-    tab.terminal->SetSender([this, connection](std::string text) {
-        try { connection->Send(std::move(text)); }
-        catch (const std::exception& error) { SetStatusText(wxString::FromUTF8(error.what())); }
-    });
-    tab.terminal->SetResize([connection](int rows, int columns) { connection->Resize(rows, columns); });
-    tab.client->Start(tab.terminal->Rows(), tab.terminal->Columns());
-    tab.terminal->SetFocus();
+    tab.last_rx_shown = UINT64_MAX;
+    tab.last_tx_shown = UINT64_MAX;
+    tab.serial_at_line_start = true;
+    auto* target = &tab;
+    if (session.protocol == SessionProtocol::Serial) {
+        tab.client.reset();
+        tab.serial_client = std::make_unique<SerialClient>(session);
+        auto* serial = tab.serial_client.get();
+        tab.terminal->SetSender([this, target, serial](std::string text) {
+            try {
+                if (serial->Send(text) && target->serial_local_echo) {
+                    target->terminal->Feed(text);
+                }
+            } catch (const std::exception& error) { SetStatusText(wxString::FromUTF8(error.what())); }
+        });
+        tab.terminal->SetResize({});
+        tab.serial_client->Start();
+        tab.terminal->SetFocus();
+    } else {
+        tab.serial_client.reset();
+        auto client = std::make_unique<SshClient>(session, FindCredential(vault_, session.credential_id));
+        tab.client = std::move(client);
+        auto* connection = tab.client.get();
+        tab.terminal->SetSender([this, connection](std::string text) {
+            try { connection->Send(std::move(text)); }
+            catch (const std::exception& error) { SetStatusText(wxString::FromUTF8(error.what())); }
+        });
+        tab.terminal->SetResize([connection](int rows, int columns) { connection->Resize(rows, columns); });
+        tab.client->Start(tab.terminal->Rows(), tab.terminal->Columns());
+        tab.terminal->SetFocus();
+    }
 }
 
 void MainFrame::ToggleSidebar() {
@@ -612,7 +679,7 @@ void MainFrame::ToggleFiles() {
             tab->bottom_book->Show();
             tab->workbench_splitter->SplitHorizontally(tab->terminal_area, tab->bottom_book, -tab->bottom_height);
         } else {
-            tab->bottom_height = std::max(FromDIP(180), tab->workbench_splitter->GetClientSize().y - tab->workbench_splitter->GetSashPosition());
+            tab->bottom_height = std::max(FromDIP(140), tab->workbench_splitter->GetClientSize().y - tab->workbench_splitter->GetSashPosition());
             tab->workbench_splitter->Unsplit(tab->bottom_book);
         }
         tab->page->Layout();
@@ -646,8 +713,14 @@ std::string MainFrame::McpListSessions() {
         nlohmann::json sessions = nlohmann::json::array();
         for (const auto& session : vault_.sessions) {
             bool open = false; bool connected = false;
-            for (const auto& tab : tabs_) if (tab->session.id == session.id) { open = true; connected = tab->client->Connected(); break; }
-            sessions.push_back({{"id", session.id}, {"name", session.name}, {"group", session.group}, {"host", session.host}, {"port", session.port}, {"open", open}, {"connected", connected}});
+            for (const auto& tab : tabs_) if (tab->session.id == session.id) { open = true; connected = tab->IsConnected(); break; }
+            if (session.protocol == SessionProtocol::Serial) {
+                sessions.push_back({{"id", session.id}, {"name", session.name}, {"group", session.group}, {"protocol", "serial"},
+                    {"serial_port", session.serial_port}, {"baud_rate", session.baud_rate}, {"open", open}, {"connected", connected}});
+            } else {
+                sessions.push_back({{"id", session.id}, {"name", session.name}, {"group", session.group}, {"protocol", "ssh"},
+                    {"host", session.host}, {"port", session.port}, {"open", open}, {"connected", connected}});
+            }
         }
         return sessions.dump();
     });
@@ -657,8 +730,10 @@ std::string MainFrame::McpSessionStatus(std::string_view id) {
     return InvokeMcpUi([this, key = std::string(id)] {
         const auto found = std::find_if(vault_.sessions.begin(), vault_.sessions.end(), [&key](const auto& session) { return session.id == key; });
         if (found == vault_.sessions.end()) throw std::runtime_error("找不到指定会话");
-        nlohmann::json result = {{"id", found->id}, {"name", found->name}, {"host", found->host}, {"port", found->port}, {"open", false}, {"connected", false}};
-        for (const auto& tab : tabs_) if (tab->session.id == key) { result["open"] = true; result["connected"] = tab->client->Connected(); break; }
+        nlohmann::json result = found->protocol == SessionProtocol::Serial
+            ? nlohmann::json{{"id", found->id}, {"name", found->name}, {"protocol", "serial"}, {"serial_port", found->serial_port}, {"baud_rate", found->baud_rate}, {"open", false}, {"connected", false}}
+            : nlohmann::json{{"id", found->id}, {"name", found->name}, {"protocol", "ssh"}, {"host", found->host}, {"port", found->port}, {"open", false}, {"connected", false}};
+        for (const auto& tab : tabs_) if (tab->session.id == key) { result["open"] = true; result["connected"] = tab->IsConnected(); break; }
         return result.dump();
     });
 }
@@ -666,7 +741,7 @@ std::string MainFrame::McpSessionStatus(std::string_view id) {
 std::string MainFrame::McpSendInput(std::string_view id, std::string_view text) {
     return InvokeMcpUi([this, key = std::string(id), input = std::string(text)] {
         for (const auto& tab : tabs_) if (tab->session.id == key) {
-            if (!tab->client->Send(input)) throw std::runtime_error("会话未连接，输入未发送");
+            if (!tab->SendBytes(input)) throw std::runtime_error("会话未连接，输入未发送");
             return nlohmann::json{{"accepted", true}, {"session_id", key}, {"bytes", input.size()}}.dump();
         }
         throw std::runtime_error("会话未打开，请先在 MapleSSH 中连接");
@@ -675,14 +750,14 @@ std::string MainFrame::McpSendInput(std::string_view id, std::string_view text) 
 
 std::string MainFrame::McpReadOutput(std::string_view id, std::size_t max_bytes) {
     return InvokeMcpUi([this, key = std::string(id), max_bytes] {
-        for (const auto& tab : tabs_) if (tab->session.id == key) return nlohmann::json{{"session_id", key}, {"output", tab->client->OutputSnapshot(max_bytes)}}.dump();
+        for (const auto& tab : tabs_) if (tab->session.id == key) return nlohmann::json{{"session_id", key}, {"output", tab->OutputSnapshot(max_bytes)}}.dump();
         throw std::runtime_error("会话未打开");
     });
 }
 
 std::string MainFrame::McpDisconnect(std::string_view id) {
     return InvokeMcpUi([this, key = std::string(id)] {
-        for (const auto& tab : tabs_) if (tab->session.id == key) { tab->client->Stop(); return nlohmann::json{{"disconnected", true}, {"session_id", key}}.dump(); }
+        for (const auto& tab : tabs_) if (tab->session.id == key) { tab->StopConnection(); return nlohmann::json{{"disconnected", true}, {"session_id", key}}.dump(); }
         throw std::runtime_error("会话未打开");
     });
 }
@@ -691,7 +766,7 @@ std::string MainFrame::McpConnect(std::string_view id) {
     return InvokeMcpUi([this, key = std::string(id)] {
         const auto found = std::find_if(vault_.sessions.begin(), vault_.sessions.end(), [&key](const auto& session) { return session.id == key; });
         if (found == vault_.sessions.end()) throw std::runtime_error("找不到指定会话");
-        FindCredential(vault_, found->credential_id);
+        if (found->protocol == SessionProtocol::Ssh) FindCredential(vault_, found->credential_id);
         for (auto& tab : tabs_) if (tab->session.id == key) {
             ConnectTab(*tab, *found);
             notebook_->SetSelection(notebook_->GetPageIndex(tab->page));
@@ -704,7 +779,8 @@ std::string MainFrame::McpConnect(std::string_view id) {
         tab->page = page.get();
         BuildTabWorkbench(*tab);
         ConnectTab(*tab, *found);
-        notebook_->AddPage(tab->page, wxString::FromUTF8(found->name), true, theme::IconBundle(theme::UiIcon::ServerIdle, 16));
+        const auto init_icon = found->protocol == SessionProtocol::Serial ? theme::UiIcon::SerialIdle : theme::UiIcon::ServerIdle;
+        notebook_->AddPage(tab->page, wxString::FromUTF8(found->name), true, theme::IconBundle(init_icon, 16));
         page.release();
         tabs_.push_back(std::move(tab));
         RefreshQuickCommands();
@@ -713,17 +789,32 @@ std::string MainFrame::McpConnect(std::string_view id) {
     });
 }
 
+void MainFrame::SaveSerialLog(Tab& tab) {
+    const auto data = tab.OutputSnapshot(4 * 1024 * 1024);
+    wxFileDialog dlg(this, wxS("保存串口日志"), {},
+        wxString::FromUTF8(tab.session.serial_port + "_log.txt"),
+        wxS("日志文件 (*.log;*.txt)|*.log;*.txt|所有文件 (*.*)|*.*"),
+        wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    if (dlg.ShowModal() != wxID_OK) return;
+    try {
+        std::ofstream out(std::filesystem::path(dlg.GetPath().ToStdWstring()), std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("无法写入日志文件");
+        if (!data.empty()) out.write(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!out) throw std::runtime_error("写入日志文件不完整");
+        SetStatusText(wxS("串口日志已保存：") + dlg.GetPath(), 0);
+    } catch (const std::exception& error) { ShowError(error); }
+}
+
 void MainFrame::BuildTabWorkbench(Tab& tab) {
     auto* target = &tab;
+    const bool is_serial = tab.IsSerial();
 
-    // Outer vertical split: Top = Terminal + Command Bar, Bottom = Sub-tabs (Files | System Monitor | Docker | Quick Commands)
     tab.workbench_splitter = new theme::FlatSplitterWindow(tab.page, theme::ChromeBg(), theme::BorderColor());
-    tab.workbench_splitter->SetMinimumPaneSize(FromDIP(150));
+    tab.workbench_splitter->SetMinimumPaneSize(FromDIP(110));
     tab.workbench_splitter->SetSashGravity(1.0);
 
-    // Top area: Terminal + FinalShell-style sleek dark command bar
     auto* cmd_splitter = new theme::FlatSplitterWindow(tab.workbench_splitter, theme::CmdBarBg(), theme::CmdBorder());
-    cmd_splitter->SetMinimumPaneSize(FromDIP(48));
+    cmd_splitter->SetMinimumPaneSize(FromDIP(is_serial ? 88 : 48));
     cmd_splitter->SetSashGravity(1.0);
     tab.terminal_area = cmd_splitter;
 
@@ -732,9 +823,56 @@ void MainFrame::BuildTabWorkbench(Tab& tab) {
     auto* command_panel = new wxPanel(cmd_splitter);
     command_panel->SetBackgroundColour(theme::CmdBarBg());
     command_panel->SetForegroundColour(theme::TermFg());
+    auto* cmd_pad = new wxBoxSizer(wxVERTICAL);
+
+    // Serial Debug Control Strip (HEX display, timestamps, echo, DTR, RTS, Break, counters, clear, save log)
+    if (is_serial) {
+        auto* debug_row = new wxBoxSizer(wxHORIZONTAL);
+        tab.serial_stats = new wxStaticText(command_panel, wxID_ANY,
+            wxString::FromUTF8(FormatSerialSummary(tab.session) + "   |   RX: 0 B   TX: 0 B"));
+        tab.serial_stats->SetForegroundColour(wxColour(148, 197, 253));
+        debug_row->Add(tab.serial_stats, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+
+        auto add_chk = [&](const wxString& label, bool initial, auto on_toggle) {
+            auto* cb = new wxCheckBox(command_panel, wxID_ANY, label);
+            cb->SetForegroundColour(theme::TermFg());
+            cb->SetBackgroundColour(theme::CmdBarBg());
+            cb->SetValue(initial);
+            cb->Bind(wxEVT_CHECKBOX, [on_toggle, cb](wxCommandEvent&) { on_toggle(cb->GetValue()); });
+            debug_row->Add(cb, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(8));
+            return cb;
+        };
+        add_chk(wxS("HEX显示"), false, [target](bool v) { target->serial_hex_display = v; });
+        add_chk(wxS("时间戳"), false, [target](bool v) { target->serial_timestamps = v; });
+        add_chk(wxS("回显"), false, [target](bool v) { target->serial_local_echo = v; });
+        add_chk("DTR", true, [target](bool v) { if (target->serial_client) target->serial_client->SetDtr(v); });
+        add_chk("RTS", true, [target](bool v) { if (target->serial_client) target->serial_client->SetRts(v); });
+
+        auto add_dbg_btn = [&](const wxString& label, const wxString& tip, auto handler) {
+            auto* b = new wxButton(command_panel, wxID_ANY, label, wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT);
+            b->SetToolTip(tip);
+            b->Bind(wxEVT_BUTTON, [handler](wxCommandEvent&) { handler(); });
+            debug_row->Add(b, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
+        };
+        add_dbg_btn("Break", wxS("发送 250ms 串口 Break 信号（用于 U-Boot / SysRq / 路由器中断）"), [target] {
+            if (target->serial_client && target->serial_client->Connected()) target->serial_client->SendBreak(250);
+        });
+        add_dbg_btn(wxS("清零"), wxS("清零 RX / TX 字节统计"), [target] {
+            if (target->serial_client) { target->serial_client->ResetCounters(); target->last_rx_shown = UINT64_MAX; }
+        });
+        add_dbg_btn(wxS("清屏"), wxS("清空当前串口终端显示缓冲区"), [target] {
+            target->terminal->Clear();
+            target->serial_at_line_start = true;
+        });
+        add_dbg_btn(wxS("保存日志…"), wxS("导出已接收的串口输出日志到本地文件"), [this, target] {
+            SaveSerialLog(*target);
+        });
+        cmd_pad->Add(debug_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, FromDIP(6));
+    }
+
     auto* cmd_outer = new wxBoxSizer(wxHORIZONTAL);
 
-    // Framed rounded-feel input box
+    // Framed command input box
     auto* input_border = new wxPanel(command_panel);
     input_border->SetBackgroundColour(theme::CmdBorder());
     auto* border_sizer = new wxBoxSizer(wxVERTICAL);
@@ -746,7 +884,9 @@ void MainFrame::BuildTabWorkbench(Tab& tab) {
     tab.command->SetFont(wxFont(wxFontInfo(10).FaceName("Cascadia Mono").Family(wxFONTFAMILY_TELETYPE)));
     tab.command->SetBackgroundColour(theme::CmdInputBg());
     tab.command->SetForegroundColour(theme::TermFg());
-    tab.command->SetToolTip(wxS("命令输入（Enter 或 Ctrl+Enter 发送，Shift+Enter 换行，Alt+↑/↓ 切换历史）"));
+    tab.command->SetToolTip(is_serial
+        ? wxS("串口发送区（Enter 或 Ctrl+Enter 发送，Shift+Enter 换行，Alt+↑/↓ 切换历史；勾选 HEX 发送可发十六进制帧如 AA 55 01）")
+        : wxS("命令输入（Enter 或 Ctrl+Enter 发送，Shift+Enter 换行，Alt+↑/↓ 切换历史）"));
 
     auto submit_from_box = [this, target](bool confirm_multi) {
         const auto text = target->command->GetValue().ToStdString(wxConvUTF8);
@@ -755,7 +895,7 @@ void MainFrame::BuildTabWorkbench(Tab& tab) {
             target->cmd_history.push_front(text);
             while (target->cmd_history.size() > 30) target->cmd_history.pop_back();
             target->history_cursor = -1;
-            target->command->Clear();
+            if (!target->serial_auto_send) target->command->Clear();
             target->command->SetFocus();
         }
     };
@@ -797,8 +937,40 @@ void MainFrame::BuildTabWorkbench(Tab& tab) {
     input_border->SetSizer(border_sizer);
     cmd_outer->Add(input_border, 1, wxEXPAND | wxRIGHT, FromDIP(6));
 
-    // FinalShell-style right-side compact action buttons: [历史] [快捷 ▾] [执行] [清空]
     auto* right_btns = new wxBoxSizer(wxHORIZONTAL);
+
+    if (is_serial) {
+        auto* hex_send_cb = new wxCheckBox(command_panel, wxID_ANY, wxS("HEX发"));
+        hex_send_cb->SetForegroundColour(theme::TermFg());
+        hex_send_cb->SetBackgroundColour(theme::CmdBarBg());
+        hex_send_cb->Bind(wxEVT_CHECKBOX, [target, hex_send_cb](wxCommandEvent&) { target->serial_hex_send = hex_send_cb->GetValue(); });
+        right_btns->Add(hex_send_cb, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
+
+        auto* eol_choice = new wxChoice(command_panel, wxID_ANY);
+        eol_choice->Append("\\r\\n");
+        eol_choice->Append("\\n");
+        eol_choice->Append("\\r");
+        eol_choice->Append(wxS("无行尾"));
+        eol_choice->SetSelection(0);
+        eol_choice->SetToolTip(wxS("文本发送时附加的行尾结束符"));
+        eol_choice->Bind(wxEVT_CHOICE, [target, eol_choice](wxCommandEvent&) { target->serial_line_ending = eol_choice->GetSelection(); });
+        right_btns->Add(eol_choice, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
+
+        auto* auto_cb = new wxCheckBox(command_panel, wxID_ANY, wxS("定时"));
+        auto_cb->SetForegroundColour(theme::TermFg());
+        auto_cb->SetBackgroundColour(theme::CmdBarBg());
+        auto_cb->SetToolTip(wxS("按设定周期自动循环发送输入框内容"));
+        auto* auto_ms = new wxSpinCtrl(command_panel, wxID_ANY, "1000", wxDefaultPosition, FromDIP(wxSize(68, -1)), wxSP_ARROW_KEYS, 100, 60000, 1000);
+        auto_ms->SetToolTip(wxS("定时发送周期（毫秒）"));
+        auto_ms->Bind(wxEVT_SPINCTRL, [target, auto_ms](wxSpinEvent&) { target->serial_auto_ms = auto_ms->GetValue(); });
+        auto_cb->Bind(wxEVT_CHECKBOX, [target, auto_cb, auto_ms](wxCommandEvent&) {
+            target->serial_auto_ms = auto_ms->GetValue();
+            target->serial_auto_send = auto_cb->GetValue();
+            target->next_auto_send = std::chrono::steady_clock::now();
+        });
+        right_btns->Add(auto_cb, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(2));
+        right_btns->Add(auto_ms, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(6));
+    }
 
     auto* hist_btn = new wxButton(command_panel, wxID_ANY, wxS("历史"), wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT);
     hist_btn->SetToolTip(wxS("查看本会话最近发送的命令（Alt+↑/↓）"));
@@ -850,13 +1022,13 @@ void MainFrame::BuildTabWorkbench(Tab& tab) {
     });
     right_btns->Add(quick_btn, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
 
-    auto* execute = new wxButton(command_panel, wxID_ANY, wxS("执行"), wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT);
+    auto* execute = new wxButton(command_panel, wxID_ANY, is_serial ? wxS("发送") : wxS("执行"), wxDefaultPosition, wxDefaultSize, wxBU_EXACTFIT);
     execute->SetBitmap(theme::IconBundle(theme::UiIcon::Connect, 14));
     execute->Bind(wxEVT_BUTTON, [this, target](wxCommandEvent&) {
-        ExecuteCommands(*target, target->command->GetValue().ToStdString(wxConvUTF8), true);
+        ExecuteCommands(*target, target->command->GetValue().ToStdString(wxConvUTF8), !target->IsSerial());
     });
     execute->Bind(wxEVT_UPDATE_UI, [target](wxUpdateUIEvent& event) {
-        event.Enable(target->client && target->client->Connected() && target->command->GetLastPosition() > 0);
+        event.Enable(target->IsConnected() && target->command->GetLastPosition() > 0);
     });
     right_btns->Add(execute, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, FromDIP(4));
 
@@ -868,38 +1040,17 @@ void MainFrame::BuildTabWorkbench(Tab& tab) {
     right_btns->Add(clear, 0, wxALIGN_CENTER_VERTICAL);
 
     cmd_outer->Add(right_btns, 0, wxALIGN_CENTER_VERTICAL);
-
-    auto* cmd_pad = new wxBoxSizer(wxVERTICAL);
     cmd_pad->Add(cmd_outer, 1, wxEXPAND | wxALL, FromDIP(6));
     command_panel->SetSizer(cmd_pad);
 
-    cmd_splitter->SplitHorizontally(tab.terminal, command_panel, -FromDIP(58));
+    cmd_splitter->SplitHorizontally(tab.terminal, command_panel, -FromDIP(is_serial ? 96 : 58));
 
-    // Bottom Workbench Sub-Tabs: 文件管理 | 系统监控 | Docker 容器 | 快捷命令
+    // Bottom Workbench Sub-Tabs
     tab.bottom_book = new wxAuiNotebook(tab.workbench_splitter, wxID_ANY, wxDefaultPosition, wxDefaultSize,
         wxAUI_NB_TOP | wxAUI_NB_TAB_MOVE | wxBORDER_NONE);
     tab.bottom_book->SetArtProvider(new theme::MapleTabArt(true));
 
-    auto files_getter = [target] {
-        if (!target->client) throw std::runtime_error("SSH 未连接");
-        return target->client->Files();
-    };
-    auto monitor_getter = [target] {
-        if (!target->client) throw std::runtime_error("SSH 未连接");
-        return target->client->Monitor();
-    };
-    auto sender_fn = [target](std::string command) {
-        return target->client && target->client->Send(std::move(command));
-    };
-
-    tab.files_panel = new FileBrowserPanel(tab.bottom_book, files_getter, sender_fn, [this] {
-        if (files_visible_) ToggleFiles();
-    });
-    tab.monitor_panel = new SystemMonitorPanel(tab.bottom_book, tab.session.host, monitor_getter);
-    tab.docker_panel = new DockerMonitorPanel(tab.bottom_book, monitor_getter, sender_fn);
-    tab.docker_page = tab.docker_panel;
-
-    // Quick Commands Sub-Tab
+    // Quick Commands Sub-Tab (shared by both SSH and Serial)
     auto* qc_page = new wxPanel(tab.bottom_book);
     qc_page->SetBackgroundColour(theme::SurfaceBg());
     auto* qc_sizer = new wxBoxSizer(wxVERTICAL);
@@ -931,12 +1082,36 @@ void MainFrame::BuildTabWorkbench(Tab& tab) {
     qc_sizer->Add(tab.shortcuts, 1, wxEXPAND | wxALL, FromDIP(10));
     qc_page->SetSizer(qc_sizer);
 
-    tab.bottom_book->AddPage(tab.files_panel, wxS("文件管理"), true, theme::IconBundle(theme::UiIcon::FolderYellow, 14));
-    tab.bottom_book->AddPage(tab.monitor_panel, wxS("系统监控"), false, theme::IconBundle(theme::UiIcon::ServerOnline, 14));
-    tab.bottom_book->AddPage(tab.docker_panel, wxS("Docker 容器"), false, theme::IconBundle(theme::UiIcon::DotGreen, 14));
-    tab.bottom_book->AddPage(qc_page, wxS("快捷命令"), false, theme::IconBundle(theme::UiIcon::Connect, 14));
+    if (!is_serial) {
+        auto files_getter = [target] {
+            if (!target->client) throw std::runtime_error("SSH 未连接");
+            return target->client->Files();
+        };
+        auto monitor_getter = [target] {
+            if (!target->client) throw std::runtime_error("SSH 未连接");
+            return target->client->Monitor();
+        };
+        auto sender_fn = [target](std::string command) {
+            return target->client && target->client->Send(std::move(command));
+        };
 
-    tab.bottom_height = FromDIP(285);
+        tab.files_panel = new FileBrowserPanel(tab.bottom_book, files_getter, sender_fn, [this] {
+            if (files_visible_) ToggleFiles();
+        });
+        tab.monitor_panel = new SystemMonitorPanel(tab.bottom_book, tab.session.host, monitor_getter);
+        tab.docker_panel = new DockerMonitorPanel(tab.bottom_book, monitor_getter, sender_fn);
+        tab.docker_page = tab.docker_panel;
+
+        tab.bottom_book->AddPage(tab.files_panel, wxS("文件管理"), true, theme::IconBundle(theme::UiIcon::FolderYellow, 14));
+        tab.bottom_book->AddPage(tab.monitor_panel, wxS("系统监控"), false, theme::IconBundle(theme::UiIcon::ServerOnline, 14));
+        tab.bottom_book->AddPage(tab.docker_panel, wxS("Docker 容器"), false, theme::IconBundle(theme::UiIcon::DotGreen, 14));
+        tab.bottom_book->AddPage(qc_page, wxS("快捷命令"), false, theme::IconBundle(theme::UiIcon::Connect, 14));
+        tab.bottom_height = FromDIP(285);
+    } else {
+        tab.bottom_book->AddPage(qc_page, wxS("快捷命令"), true, theme::IconBundle(theme::UiIcon::Connect, 14));
+        tab.bottom_height = FromDIP(145);
+    }
+
     tab.workbench_splitter->SplitHorizontally(cmd_splitter, tab.bottom_book, -tab.bottom_height);
     if (!files_visible_) tab.workbench_splitter->Unsplit(tab.bottom_book);
 
@@ -1006,18 +1181,41 @@ void MainFrame::DeleteQuickCommand(const std::string& id) {
 
 bool MainFrame::ExecuteCommands(Tab& tab, std::string_view text, bool confirm_multiline) {
     try {
-        if (!tab.client || !tab.client->Connected()) throw std::runtime_error("当前会话尚未连接，命令未发送");
+        if (!tab.IsConnected()) throw std::runtime_error(tab.IsSerial() ? "串口未打开，数据未发送" : "当前会话尚未连接，命令未发送");
+        if (tab.IsSerial()) {
+            std::string payload;
+            if (tab.serial_hex_send) {
+                payload = ParseHexInput(text);
+            } else {
+                if (text.empty()) throw std::runtime_error("发送内容为空");
+                payload = PrepareSerialTextPayload(text, tab.serial_line_ending);
+            }
+            if (!tab.SendBytes(payload)) throw std::runtime_error("串口已关闭，数据未发送");
+            if (tab.serial_local_echo) {
+                tab.terminal->Feed(tab.serial_hex_display ? FormatHexDump(payload) : payload);
+            }
+            SetStatusText(wxString::FromUTF8(tab.session.name) + wxString::Format(wxS("：已发送 %zu 字节"), payload.size()), 0);
+            return true;
+        }
         const auto commands = PrepareCommands(text);
         if (confirm_multiline && commands.lines > 1) {
             const auto message = wxString::Format(wxS("将向 %s（%s:%u）发送 %zu 行命令。\n命令可能立即执行，确认继续？"),
                 wxString::FromUTF8(tab.session.name), wxString::FromUTF8(tab.session.host), static_cast<unsigned int>(tab.session.port), commands.lines);
             if (wxMessageBox(message, wxS("执行多行命令"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) return false;
         }
-        if (!tab.client->Send(commands.input)) throw std::runtime_error("当前会话已断开，命令未发送");
+        if (!tab.SendBytes(commands.input)) throw std::runtime_error("当前会话已断开，命令未发送");
         SetStatusText(wxString::FromUTF8(tab.session.name) + wxS("：命令已发送"), 0);
         tab.terminal->SetFocus();
         return true;
-    } catch (const std::exception& error) { ShowError(error); return false; }
+    } catch (const std::exception& error) {
+        if (tab.serial_auto_send) {
+            tab.serial_auto_send = false;
+            SetStatusText(wxString::FromUTF8(error.what()), 0);
+        } else {
+            ShowError(error);
+        }
+        return false;
+    }
 }
 
 void MainFrame::Settings() {
@@ -1057,7 +1255,7 @@ void MainFrame::Backup() {
         job->kind = JobKind::Backup;
         job->client = std::make_shared<WebDavClient>(vault_.webdav);
         job->name = WebDavClient::NewBackupName();
-        if (wxMessageBox(wxS("将会话、SSH 密码、私钥和快捷命令上传到所设置的 WebDAV。\n不包含本机指纹或 WebDAV 登录资料。确认备份？"), wxS("手动备份"), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION, this) != wxYES) return;
+        if (wxMessageBox(wxS("将会话（含串口配置）、SSH 密码、私钥和快捷命令上传到所设置的 WebDAV。\n不包含本机指纹或 WebDAV 登录资料。确认备份？"), wxS("手动备份"), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION, this) != wxYES) return;
         auto catalog = vault_;
         catalog.webdav = {};
         Launch(job, [catalog = std::move(catalog)](Job& state) {
@@ -1135,41 +1333,86 @@ void MainFrame::Poll(wxTimerEvent&) {
     struct Guard { bool& flag; ~Guard() { flag = false; } } guard{polling_};
 
     bool connection_changed = false;
+    const auto now = std::chrono::steady_clock::now();
+
     for (auto& tab : tabs_) {
-        for (const auto& event : tab->client->Drain()) {
-            if (event.kind == SshEventKind::Output) {
-                tab->terminal->Feed(event.text);
-            } else if (event.kind == SshEventKind::State) {
-                const auto page = notebook_->GetPageIndex(tab->page);
-                if (page != wxNOT_FOUND) {
-                    notebook_->SetPageText(page, wxString::FromUTF8(tab->session.name + " · " + event.text));
-                }
-                tab->terminal->FeedStatus(event.text);
-                SetStatusText(wxString::FromUTF8(tab->session.name + "：" + event.text), 0);
-                connection_changed = true;
-            } else {
-                bool accepted = false;
-                try {
-                    const auto trust = keys_.Check(tab->session.host, tab->session.port, event.algorithm, event.key);
-                    if (trust == Trust::Match) accepted = true;
-                    else if (trust == Trust::Mismatch) wxMessageBox(wxS("服务器主机密钥与本机记录不一致，已阻止认证。\n请通过可信通道核实服务器身份，不要直接忽略。"), wxS("主机密钥变化"), wxOK | wxICON_ERROR, this);
-                    else {
-                        const auto prompt = wxString::FromUTF8(tab->session.host + ":" + std::to_string(tab->session.port) + "\n" + event.algorithm + "\n" + event.text + "\n\n请通过可信通道核实以上指纹。是否信任并仅在本机保存？");
-                        accepted = wxMessageBox(prompt, wxS("首次连接：确认服务器身份"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) == wxYES;
-                        if (accepted) keys_.Accept(tab->session.host, tab->session.port, event.algorithm, event.key);
+        if (tab->IsSerial()) {
+            if (tab->serial_client) {
+                for (const auto& event : tab->serial_client->Drain()) {
+                    if (event.kind == SerialEventKind::Output) {
+                        if (tab->serial_hex_display) {
+                            const auto prefix = tab->serial_timestamps ? (CurrentTimestampPrefix() + "\r\n") : std::string{};
+                            tab->terminal->Feed(prefix + FormatHexDump(event.text));
+                        } else if (tab->serial_timestamps) {
+                            tab->terminal->Feed(ApplyLineTimestamps(event.text, tab->serial_at_line_start, CurrentTimestampPrefix()));
+                        } else {
+                            tab->terminal->Feed(event.text);
+                        }
+                    } else {
+                        const auto page = notebook_->GetPageIndex(tab->page);
+                        if (page != wxNOT_FOUND) {
+                            notebook_->SetPageText(page, wxString::FromUTF8(tab->session.name + " · " + event.text));
+                        }
+                        tab->terminal->FeedStatus(event.text);
+                        SetStatusText(wxString::FromUTF8(tab->session.name + "：" + event.text), 0);
+                        connection_changed = true;
                     }
-                } catch (const std::exception& error) { accepted = false; ShowError(error); }
-                tab->client->ConfirmHost(accepted);
+                }
+                if (tab->serial_stats) {
+                    const auto rx = tab->serial_client->RxBytes();
+                    const auto tx = tab->serial_client->TxBytes();
+                    if (rx != tab->last_rx_shown || tx != tab->last_tx_shown) {
+                        tab->last_rx_shown = rx;
+                        tab->last_tx_shown = tx;
+                        tab->serial_stats->SetLabel(wxString::FromUTF8(
+                            FormatSerialSummary(tab->session) + "   |   RX: " + FormatHumanBytes(rx) + "   TX: " + FormatHumanBytes(tx)));
+                    }
+                }
+                if (tab->serial_auto_send && tab->serial_client->Connected() && now >= tab->next_auto_send) {
+                    const auto text = tab->command->GetValue().ToStdString(wxConvUTF8);
+                    if (!text.empty()) ExecuteCommands(*tab, text, false);
+                    tab->next_auto_send = now + std::chrono::milliseconds(std::clamp(tab->serial_auto_ms, 100, 60000));
+                }
+            }
+        } else if (tab->client) {
+            for (const auto& event : tab->client->Drain()) {
+                if (event.kind == SshEventKind::Output) {
+                    tab->terminal->Feed(event.text);
+                } else if (event.kind == SshEventKind::State) {
+                    const auto page = notebook_->GetPageIndex(tab->page);
+                    if (page != wxNOT_FOUND) {
+                        notebook_->SetPageText(page, wxString::FromUTF8(tab->session.name + " · " + event.text));
+                    }
+                    tab->terminal->FeedStatus(event.text);
+                    SetStatusText(wxString::FromUTF8(tab->session.name + "：" + event.text), 0);
+                    connection_changed = true;
+                } else {
+                    bool accepted = false;
+                    try {
+                        const auto trust = keys_.Check(tab->session.host, tab->session.port, event.algorithm, event.key);
+                        if (trust == Trust::Match) accepted = true;
+                        else if (trust == Trust::Mismatch) wxMessageBox(wxS("服务器主机密钥与本机记录不一致，已阻止认证。\n请通过可信通道核实服务器身份，不要直接忽略。"), wxS("主机密钥变化"), wxOK | wxICON_ERROR, this);
+                        else {
+                            const auto prompt = wxString::FromUTF8(tab->session.host + ":" + std::to_string(tab->session.port) + "\n" + event.algorithm + "\n" + event.text + "\n\n请通过可信通道核实以上指纹。是否信任并仅在本机保存？");
+                            accepted = wxMessageBox(prompt, wxS("首次连接：确认服务器身份"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) == wxYES;
+                            if (accepted) keys_.Accept(tab->session.host, tab->session.port, event.algorithm, event.key);
+                        }
+                    } catch (const std::exception& error) { accepted = false; ShowError(error); }
+                    tab->client->ConfirmHost(accepted);
+                }
             }
         }
 
-        const bool online = tab->client->Connected();
+        const bool online = tab->IsConnected();
         if (online != tab->last_online_icon) {
             tab->last_online_icon = online;
             connection_changed = true;
             const auto page = notebook_->GetPageIndex(tab->page);
             if (page != wxNOT_FOUND) {
-                notebook_->SetPageBitmap(page, theme::IconBundle(online ? theme::UiIcon::ServerOnline : theme::UiIcon::ServerIdle, 16));
+                const auto ic = tab->IsSerial()
+                    ? (online ? theme::UiIcon::SerialOnline : theme::UiIcon::SerialIdle)
+                    : (online ? theme::UiIcon::ServerOnline : theme::UiIcon::ServerIdle);
+                notebook_->SetPageBitmap(page, theme::IconBundle(ic, 16));
             }
         }
     }
@@ -1179,11 +1422,14 @@ void MainFrame::Poll(wxTimerEvent&) {
     }
 
     for (auto& tab : tabs_) {
-        const bool connected = tab->client->Connected();
-        tab->files_panel->Poll(connected);
-        tab->monitor_panel->Poll(connected);
-        const bool docker_tab_active = (tab->bottom_book->GetCurrentPage() == tab->docker_page);
-        tab->docker_panel->Poll(connected, docker_tab_active);
+        if (tab->IsSerial()) continue;
+        const bool connected = tab->IsConnected();
+        if (tab->files_panel) tab->files_panel->Poll(connected);
+        if (tab->monitor_panel) tab->monitor_panel->Poll(connected);
+        if (tab->docker_panel) {
+            const bool docker_tab_active = (tab->bottom_book->GetCurrentPage() == tab->docker_page);
+            tab->docker_panel->Poll(connected, docker_tab_active);
+        }
     }
 
     CompleteJob();
@@ -1191,7 +1437,7 @@ void MainFrame::Poll(wxTimerEvent&) {
 
 void MainFrame::Close(wxCloseEvent& event) {
     if (!relaunching_for_update_ && event.CanVeto() && (!tabs_.empty() || job_) &&
-        wxMessageBox(wxS("退出将断开所有 SSH 连接并取消进行中的网络操作。确认退出？"), wxS("退出 MapleSSH"), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION, this) != wxYES) {
+        wxMessageBox(wxS("退出将断开所有 SSH / 串口连接并取消进行中的网络操作。确认退出？"), wxS("退出 MapleSSH"), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION, this) != wxYES) {
         event.Veto();
         return;
     }

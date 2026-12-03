@@ -43,6 +43,7 @@ add_library(maplessh_core STATIC
     src/host_keys.cpp
     src/webdav.cpp
     src/updater.cpp
+    src/serial_client.cpp
     src/backup_labels.cpp
     src/command_input.cpp
     src/file_paths.cpp)
@@ -50,7 +51,7 @@ target_include_directories(maplessh_core PUBLIC src "${MAPLE_DOWNLOADS}/include"
 target_compile_definitions(maplessh_core PUBLIC
     MAPLE_APP_VERSION="${PROJECT_VERSION}"
     MAPLE_GITHUB_REPO="fengzhanhuaer/MapleSSH")
-target_link_libraries(maplessh_core PUBLIC OpenSSL::Crypto winhttp ws2_32 crypt32 xmllite shlwapi ole32)
+target_link_libraries(maplessh_core PUBLIC OpenSSL::Crypto winhttp ws2_32 crypt32 xmllite shlwapi ole32 setupapi)
 target_compile_options(maplessh_core PRIVATE /W4)
 add_library(maplessh_files STATIC
     src/ssh_transport.cpp
@@ -81,6 +82,11 @@ target_compile_definitions(MapleSSH PRIVATE
     MAPLE_RC_VERSION_STR="${PROJECT_VERSION}")
 target_compile_options(MapleSSH PRIVATE /W4)
 set_target_properties(MapleSSH PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# Explicit developer tool: export the same artwork used by the welcome screen.
+add_executable(maplessh_icon_export EXCLUDE_FROM_ALL scripts/export-icon.cpp src/ui_theme.cpp)
+target_include_directories(maplessh_icon_export PRIVATE src)
+target_link_libraries(maplessh_icon_export PRIVATE wx::core wx::base wx::aui)
 endif()
 include(CTest)
 enable_testing()
@@ -116,5 +122,8 @@ add_test(NAME github_updater COMMAND maplessh_updater_tests)
 add_executable(maplessh_monitor_tests tests/monitor_tests.cpp)
 target_link_libraries(maplessh_monitor_tests PRIVATE maplessh_files)
 add_test(NAME realtime_monitor_parser COMMAND maplessh_monitor_tests)
+add_executable(maplessh_serial_tests tests/serial_tests.cpp)
+target_link_libraries(maplessh_serial_tests PRIVATE maplessh_core)
+add_test(NAME serial_port_support COMMAND maplessh_serial_tests)
 add_executable(maplessh_integration_tests tests/integration_tests.cpp src/ssh_client.cpp)
 target_link_libraries(maplessh_integration_tests PRIVATE maplessh_files)
