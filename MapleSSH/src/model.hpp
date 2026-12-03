@@ -60,6 +60,7 @@ void ValidateCatalog(const Vault& vault);
 const Credential& FindCredential(const Vault& vault, std::string_view id);
 void RemoveCredential(Vault& vault, std::string_view id);
 Vault RenameGroup(const Vault& vault, std::string_view previous, std::string_view updated);
+Session MakeSessionCopy(const Vault& vault, const Session& source);
 std::string SerializeVault(const Vault& vault);
 Vault ParseVault(std::string_view text);
 std::string SerializeBackup(const Vault& vault);

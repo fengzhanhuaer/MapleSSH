@@ -122,6 +122,7 @@ private:
     void CancelMcpApprovals();
     std::string SelectedId() const;
     void Edit(bool create, SessionProtocol default_protocol = SessionProtocol::Ssh);
+    void Duplicate();
     void Delete();
     void TreeMenu(wxTreeEvent& event);
     void RenameSelectedGroup();

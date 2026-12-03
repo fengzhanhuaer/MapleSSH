@@ -253,6 +253,32 @@ Vault RenameGroup(const Vault& vault, std::string_view previous, std::string_vie
     if (!found) throw std::runtime_error("分组不存在");
     ValidateCatalog(result); return result;
 }
+Session MakeSessionCopy(const Vault& vault, const Session& source) {
+    Session copy = source;
+    copy.id.clear();
+    auto trim_utf8 = [](std::string_view text, std::size_t max_bytes) {
+        if (text.size() <= max_bytes) return std::string(text);
+        std::size_t len = max_bytes;
+        while (len > 0 && (static_cast<unsigned char>(text[len]) & 0xC0) == 0x80) --len;
+        return std::string(text.substr(0, len));
+    };
+    auto name_exists = [&](std::string_view candidate) {
+        return std::any_of(vault.sessions.begin(), vault.sessions.end(),
+            [&](const auto& session) { return session.name == candidate && session.group == source.group; });
+    };
+    const std::string base = source.name.empty() ? std::string("会话") : source.name;
+    for (int index = 1; index <= 1000; ++index) {
+        const std::string suffix = index == 1 ? std::string(" - 副本") : (" - 副本 " + std::to_string(index));
+        const std::size_t budget = suffix.size() < 256 ? (256 - suffix.size()) : 0;
+        std::string candidate = trim_utf8(base, budget) + suffix;
+        if (!name_exists(candidate)) {
+            copy.name = std::move(candidate);
+            return copy;
+        }
+    }
+    copy.name = trim_utf8(base, 240) + " - 副本";
+    return copy;
+}
 std::string SerializeVault(const Vault& vault) {
     CheckString(vault.webdav.url, 8192); CheckString(vault.webdav.username, 1024); CheckString(vault.webdav.password, 65536); CheckString(vault.webdav.directory, 1024);
     auto object = CatalogJson(vault, "maplessh-vault");

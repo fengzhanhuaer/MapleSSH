@@ -73,7 +73,41 @@ int main() {
         }
         Require(migration_copy, "credential migration did not preserve the old configuration");
         Require(storage.Load().credentials.size() == 1, "migrated configuration cannot be reopened");
-        std::cout << "Shared credentials, migration, backups, deletion guard and group rename PASS\n";
+
+        // Duplicate session helper (SSH + Serial + incremental copy naming + UTF-8 length safety)
+        const auto ssh_copy1 = MakeSessionCopy(vault, first);
+        Require(ssh_copy1.id.empty(), "duplicated session must clear id");
+        Require(ssh_copy1.name == "服务器一 - 副本", "first copy name mismatch");
+        Require(ssh_copy1.host == first.host && ssh_copy1.port == first.port && ssh_copy1.credential_id == first.credential_id && ssh_copy1.group == first.group, "duplicated SSH fields mismatch");
+        auto vault_with_copy = vault;
+        auto saved_copy1 = ssh_copy1; saved_copy1.id = "copy-1";
+        vault_with_copy.sessions.push_back(saved_copy1);
+        const auto ssh_copy2 = MakeSessionCopy(vault_with_copy, first);
+        Require(ssh_copy2.name == "服务器一 - 副本 2", "second copy name should increment");
+
+        Session serial_src;
+        serial_src.id = "ser-1";
+        serial_src.name = "3568J";
+        serial_src.group = "3568J";
+        serial_src.protocol = SessionProtocol::Serial;
+        serial_src.serial_port = "COM20";
+        serial_src.baud_rate = 1500000;
+        serial_src.flow_control = "xonxoff";
+        serial_src.serial_auto_login = true;
+        serial_src.serial_username = "root";
+        serial_src.serial_password = "pw";
+        vault_with_copy.sessions.push_back(serial_src);
+        const auto serial_copy = MakeSessionCopy(vault_with_copy, serial_src);
+        Require(serial_copy.id.empty() && serial_copy.protocol == SessionProtocol::Serial, "serial copy protocol/id mismatch");
+        Require(serial_copy.name == "3568J - 副本" && serial_copy.serial_port == "COM20" && serial_copy.baud_rate == 1500000 && serial_copy.flow_control == "xonxoff", "serial copy params mismatch");
+        Require(serial_copy.serial_auto_login && serial_copy.serial_username == "root" && serial_copy.serial_password == "pw", "serial copy auto-login mismatch");
+
+        Session long_name_src = first;
+        long_name_src.name = std::string(255, 'a');
+        const auto long_copy = MakeSessionCopy(vault_with_copy, long_name_src);
+        Require(long_copy.name.size() <= 256, "long copy name exceeded 256 bytes");
+
+        std::cout << "Shared credentials, migration, backups, deletion guard, group rename and duplicate session PASS\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

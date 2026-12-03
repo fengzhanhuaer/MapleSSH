@@ -46,7 +46,7 @@ private:
 };
 class SessionDialog : public wxDialog {
 public:
-    SessionDialog(wxWindow* parent, Session initial, Vault vault);
+    SessionDialog(wxWindow* parent, Session initial, Vault vault, const wxString& title_override = wxEmptyString);
     Session Result() const { return result_; }
     Vault ResultVault() const { return vault_; }
 private:

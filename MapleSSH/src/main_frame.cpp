@@ -27,6 +27,7 @@ enum {
     IdNew = wxID_HIGHEST + 1,
     IdNewSerial,
     IdEdit,
+    IdDuplicate,
     IdDelete,
     IdConnect,
     IdDisconnect,
@@ -119,6 +120,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     sessions->Append(IdNew, wxS("新增 SSH 会话\tCtrl+N"));
     sessions->Append(IdNewSerial, wxS("新增串口会话 (COM)…\tCtrl+Shift+S"));
     sessions->Append(IdEdit, wxS("编辑会话"));
+    sessions->Append(IdDuplicate, wxS("复制会话…\tCtrl+D"));
     sessions->Append(IdDelete, wxS("删除会话"));
     sessions->AppendSeparator();
     sessions->Append(IdConnect, wxS("连接 / 打开\tCtrl+Enter"));
@@ -329,6 +331,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { Edit(true, SessionProtocol::Ssh); }, IdNew);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { Edit(true, SessionProtocol::Serial); }, IdNewSerial);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { Edit(false); }, IdEdit);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { Duplicate(); }, IdDuplicate);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { Delete(); }, IdDelete);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { ConnectSelected(); }, IdConnect);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { if (auto* tab = ActiveTab()) tab->StopConnection(); }, IdDisconnect);
@@ -496,6 +499,21 @@ void MainFrame::Edit(bool create, SessionProtocol default_protocol) {
     Save(std::move(updated));
 }
 
+void MainFrame::Duplicate() {
+    if (job_) return;
+    const auto id = SelectedId();
+    const auto found = std::find_if(vault_.sessions.begin(), vault_.sessions.end(), [&id](const auto& session) { return session.id == id; });
+    if (found == vault_.sessions.end()) return;
+    SessionDialog dialog(this, MakeSessionCopy(vault_, *found), vault_, wxS("复制会话"));
+    if (dialog.ShowModal() != wxID_OK) return;
+    auto updated = dialog.ResultVault();
+    const auto session = dialog.Result();
+    const auto pos = std::find_if(updated.sessions.begin(), updated.sessions.end(), [&id](const auto& entry) { return entry.id == id; });
+    if (pos != updated.sessions.end()) updated.sessions.insert(std::next(pos), session);
+    else updated.sessions.push_back(session);
+    Save(std::move(updated));
+}
+
 void MainFrame::TreeMenu(wxTreeEvent& event) {
     if (job_ || !event.GetItem().IsOk()) return;
     tree_->SelectItem(event.GetItem());
@@ -511,6 +529,7 @@ void MainFrame::TreeMenu(wxTreeEvent& event) {
         menu.Append(IdConnect, wxS("连接 / 打开"));
         menu.AppendSeparator();
         menu.Append(IdEdit, wxS("编辑会话…"));
+        menu.Append(IdDuplicate, wxS("复制会话…"));
         menu.Append(IdDelete, wxS("删除会话…"));
         tree_->PopupMenu(&menu);
     }

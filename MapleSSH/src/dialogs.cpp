@@ -131,8 +131,8 @@ void CredentialManagerDialog::Edit(bool create) {
     if (create) vault_.credentials.push_back(credential); else vault_.credentials.at(selection) = credential;
     RefreshList(credential.id);
 }
-SessionDialog::SessionDialog(wxWindow* parent, Session initial, Vault vault)
-    : wxDialog(parent, wxID_ANY, initial.id.empty() ? wxS("新增会话") : wxS("编辑会话"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+SessionDialog::SessionDialog(wxWindow* parent, Session initial, Vault vault, const wxString& title_override)
+    : wxDialog(parent, wxID_ANY, !title_override.empty() ? title_override : wxString(initial.id.empty() ? wxS("新增会话") : wxS("编辑会话")), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
       result_(std::move(initial)), vault_(std::move(vault)) {
     auto* layout = new wxBoxSizer(wxVERTICAL);
 
