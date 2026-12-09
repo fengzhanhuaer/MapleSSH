@@ -110,6 +110,7 @@ private:
     void UpdateSessionIcons();
     void ToggleSidebar();
     void ToggleMcp();
+    void ConfigureMcp();
     void ToggleFiles();
     void CheckForUpdates();
     std::string InvokeMcpUi(std::function<std::string()> work);

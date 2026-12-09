@@ -129,6 +129,19 @@ private:
     void PollDelete(wxTimerEvent& event);
     void CancelOrClose();
 };
+class McpSettingsDialog : public wxDialog {
+public:
+    McpSettingsDialog(wxWindow* parent, McpSettings initial, bool running);
+    McpSettings Result() const { return result_; }
+private:
+    McpSettings result_;
+    bool running_ = false;
+    wxComboBox* host_ = nullptr;
+    wxSpinCtrl* port_ = nullptr;
+    wxTextCtrl* endpoint_ = nullptr;
+    wxStaticText* notice_ = nullptr;
+    void UpdatePreview();
+};
 class UpdateDialog : public wxDialog {
 public:
     explicit UpdateDialog(wxWindow* parent);

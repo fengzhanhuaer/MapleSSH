@@ -6,8 +6,10 @@
 #include <string_view>
 #include <thread>
 #include <mutex>
+#include <vector>
 
 namespace maple {
+std::vector<std::string> LocalMcpBindAddresses();
 class McpServer final {
 public:
     struct Callbacks {
@@ -22,9 +24,12 @@ public:
     explicit McpServer(Callbacks callbacks);
     ~McpServer();
     void Start(std::uint16_t port = 18542);
+    void Start(std::string host, std::uint16_t port = 18542);
     void Stop();
     bool Running() const { return running_; }
+    std::string Host() const { return host_; }
     std::uint16_t Port() const { return port_; }
+    std::string EndpointUrl() const;
 private:
     void Run(std::stop_token stop);
     void HandleClient(std::uintptr_t client);
@@ -32,6 +37,7 @@ private:
     Callbacks callbacks_;
     std::jthread worker_;
     std::atomic<std::uintptr_t> listen_socket_{static_cast<std::uintptr_t>(-1)};
+    std::string host_ = "127.0.0.1";
     std::uint16_t port_ = 0;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{true};

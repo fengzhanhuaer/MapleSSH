@@ -1,8 +1,11 @@
 #include "model.hpp"
 #include "crypto.hpp"
 #include "command_input.hpp"
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cctype>
 #include <set>
 #include <stdexcept>
 
@@ -79,7 +82,10 @@ Vault ReadCatalog(const Json& object, std::string_view type, bool local) {
     std::set<std::string> fields{"version", "type", "sessions"};
     if (!legacy) fields.insert("credentials");
     if (object.at("version") == 3) fields.insert("quick_commands");
-    if (local) fields.insert("webdav");
+    if (local) {
+        fields.insert("webdav");
+        if (object.contains("mcp")) fields.insert("mcp");
+    }
     ExactFields(object, fields);
     Vault vault;
     if (object.at("version") == 3) {
@@ -279,11 +285,65 @@ Session MakeSessionCopy(const Vault& vault, const Session& source) {
     copy.name = trim_utf8(base, 240) + " - 副本";
     return copy;
 }
+std::string NormalizeMcpHost(std::string_view host) {
+    const auto first = host.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) throw std::runtime_error("MCP 监听 IP 不能为空");
+    auto trimmed = host.substr(first, host.find_last_not_of(" \t\r\n") - first + 1);
+    if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']') {
+        trimmed = trimmed.substr(1, trimmed.size() - 2);
+    }
+    if (trimmed.empty() || trimmed.size() > 256 || trimmed.find('\0') != std::string_view::npos) {
+        throw std::runtime_error("MCP 监听 IP 格式无效");
+    }
+    std::string lower(trimmed);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (lower == "localhost") return "127.0.0.1";
+    in_addr addr4{};
+    if (inet_pton(AF_INET, lower.c_str(), &addr4) == 1) {
+        char canonical[INET_ADDRSTRLEN]{};
+        if (inet_ntop(AF_INET, &addr4, canonical, sizeof(canonical))) return canonical;
+        return lower;
+    }
+    in6_addr addr6{};
+    if (inet_pton(AF_INET6, lower.c_str(), &addr6) == 1) {
+        char canonical[INET6_ADDRSTRLEN]{};
+        if (inet_ntop(AF_INET6, &addr6, canonical, sizeof(canonical))) return canonical;
+        return lower;
+    }
+    throw std::runtime_error("MCP 监听 IP 须为有效的 IPv4 或 IPv6 地址（例如 127.0.0.1、0.0.0.0、::1）");
+}
+bool IsLoopbackMcpHost(std::string_view host) {
+    try {
+        const auto normalized = NormalizeMcpHost(host);
+        in_addr addr4{};
+        if (inet_pton(AF_INET, normalized.c_str(), &addr4) == 1) {
+            return (ntohl(addr4.s_addr) >> 24) == 127;
+        }
+        in6_addr addr6{};
+        if (inet_pton(AF_INET6, normalized.c_str(), &addr6) == 1) {
+            return IN6_IS_ADDR_LOOPBACK(&addr6) != 0;
+        }
+    } catch (...) {}
+    return false;
+}
+void ValidateMcpSettings(const McpSettings& settings, bool allow_ephemeral_port) {
+    (void)NormalizeMcpHost(settings.host);
+    if (!allow_ephemeral_port && settings.port == 0) {
+        throw std::runtime_error("MCP 监听端口须为 1–65535");
+    }
+}
+std::string FormatMcpEndpoint(std::string_view host, std::uint16_t port) {
+    std::string h(host);
+    if (h.find(':') != std::string::npos && !h.starts_with("[")) h = "[" + h + "]";
+    return "http://" + h + ":" + std::to_string(port) + "/mcp";
+}
 std::string SerializeVault(const Vault& vault) {
     CheckString(vault.webdav.url, 8192); CheckString(vault.webdav.username, 1024); CheckString(vault.webdav.password, 65536); CheckString(vault.webdav.directory, 1024);
     if (vault.webdav.max_backups < 1 || vault.webdav.max_backups > MaxBackupLimit) {
         throw std::runtime_error("云端备份保留份数须为 1–100");
     }
+    ValidateMcpSettings(vault.mcp);
+    const auto mcp_host = NormalizeMcpHost(vault.mcp.host);
     auto object = CatalogJson(vault, "maplessh-vault");
     object["webdav"] = {
         {"url", vault.webdav.url},
@@ -291,6 +351,10 @@ std::string SerializeVault(const Vault& vault) {
         {"password", vault.webdav.password},
         {"directory", vault.webdav.directory},
         {"max_backups", vault.webdav.max_backups}
+    };
+    object["mcp"] = {
+        {"host", mcp_host},
+        {"port", vault.mcp.port}
     };
     return Dump(object);
 }
@@ -316,6 +380,14 @@ Vault ParseVault(std::string_view text) {
         settings.at("directory").get<std::string>(),
         max_backups
     };
+    if (object.contains("mcp")) {
+        const auto& mcp = object.at("mcp");
+        ExactFields(mcp, {"host", "port"});
+        if (!mcp.at("port").is_number_integer()) throw std::runtime_error("MCP 监听端口无效");
+        const auto port = mcp.at("port").get<std::int64_t>();
+        if (port < 1 || port > 65535) throw std::runtime_error("MCP 监听端口须为 1–65535");
+        vault.mcp = {NormalizeMcpHost(mcp.at("host").get<std::string>()), static_cast<std::uint16_t>(port)};
+    }
     SerializeVault(vault); return vault;
 }
 std::string SerializeBackup(const Vault& vault) { return Dump(CatalogJson(vault, "maplessh-backup")); }

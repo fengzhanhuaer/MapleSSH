@@ -1,11 +1,13 @@
 #include "dialogs.hpp"
 #include "backup_labels.hpp"
 #include "crypto.hpp"
+#include "mcp_server.hpp"
 #include "monitor_client.hpp"
 #include "serial_client.hpp"
 #include "storage.hpp"
 #include "ui_theme.hpp"
 #include "webdav.hpp"
+#include <wx/clipbrd.h>
 #include <wx/filedlg.h>
 #include <wx/choice.h>
 #include <wx/utils.h>
@@ -615,6 +617,117 @@ void BackupManagerDialog::CancelOrClose() {
     closing_ = true;
     client_->Cancel();
     status_->SetLabel(wxS("正在取消删除，请稍候…"));
+}
+
+McpSettingsDialog::McpSettingsDialog(wxWindow* parent, McpSettings initial, bool running)
+    : wxDialog(parent, wxID_ANY, wxS("MCP 服务设置"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
+      result_(std::move(initial)), running_(running) {
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    auto* intro = new wxStaticText(this, wxID_ANY,
+        wxS("设置内置 MCP Streamable HTTP 服务的监听 IP 与端口（仅保存在本机 config/vault.json，不上传到云端备份）。"));
+    intro->Wrap(520);
+    layout->Add(intro, 0, wxEXPAND | wxALL, 16);
+
+    auto* grid = new wxFlexGridSizer(2, 10, 12);
+    grid->AddGrowableCol(1);
+
+    grid->Add(new wxStaticText(this, wxID_ANY, wxS("监听 IP")), 0, wxALIGN_CENTER_VERTICAL);
+    wxArrayString candidates;
+    for (const auto& ip : LocalMcpBindAddresses()) candidates.Add(wxString::FromUTF8(ip));
+    const auto initial_host = wxString::FromUTF8(result_.host.empty() ? std::string(DefaultMcpHost) : result_.host);
+    if (candidates.Index(initial_host) == wxNOT_FOUND) candidates.Insert(initial_host, 0);
+    host_ = new wxComboBox(this, wxID_ANY, initial_host, wxDefaultPosition, wxDefaultSize, candidates, wxCB_DROPDOWN);
+    host_->SetHint(wxS("例如 127.0.0.1（本机）、0.0.0.0（所有网卡）或 ::1"));
+    grid->Add(host_, 1, wxEXPAND);
+
+    grid->Add(new wxStaticText(this, wxID_ANY, wxS("监听端口")), 0, wxALIGN_CENTER_VERTICAL);
+    auto* port_row = new wxBoxSizer(wxHORIZONTAL);
+    const int initial_port = result_.port == 0 ? static_cast<int>(DefaultMcpPort) : static_cast<int>(result_.port);
+    port_ = new wxSpinCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, FromDIP(wxSize(110, -1)),
+        wxSP_ARROW_KEYS, 1, 65535, initial_port);
+    port_row->Add(port_, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 10);
+    auto* reset_btn = new wxButton(this, wxID_ANY, wxS("恢复默认 (127.0.0.1:18542)"));
+    port_row->Add(reset_btn, 0, wxALIGN_CENTER_VERTICAL);
+    grid->Add(port_row, 1, wxEXPAND);
+
+    grid->Add(new wxStaticText(this, wxID_ANY, wxS("端点地址")), 0, wxALIGN_CENTER_VERTICAL);
+    auto* ep_row = new wxBoxSizer(wxHORIZONTAL);
+    endpoint_ = new wxTextCtrl(this, wxID_ANY, wxEmptyString, wxDefaultPosition, wxDefaultSize, wxTE_READONLY);
+    ep_row->Add(endpoint_, 1, wxEXPAND | wxRIGHT, 8);
+    auto* copy_btn = new wxButton(this, wxID_ANY, wxS("复制地址"));
+    ep_row->Add(copy_btn, 0, wxALIGN_CENTER_VERTICAL);
+    grid->Add(ep_row, 1, wxEXPAND);
+
+    layout->Add(grid, 0, wxEXPAND | wxLEFT | wxRIGHT, 16);
+
+    notice_ = new wxStaticText(this, wxID_ANY, wxEmptyString, wxDefaultPosition, FromDIP(wxSize(520, 48)));
+    layout->Add(notice_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+    layout->Add(CreateSeparatedButtonSizer(wxOK | wxCANCEL), 0, wxEXPAND | wxALL, 16);
+
+    SetSizerAndFit(layout);
+    SetMinSize(FromDIP(wxSize(580, -1)));
+    UpdatePreview();
+
+    host_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { UpdatePreview(); });
+    host_->Bind(wxEVT_COMBOBOX, [this](wxCommandEvent&) { UpdatePreview(); });
+    port_->Bind(wxEVT_SPINCTRL, [this](wxSpinEvent&) { UpdatePreview(); });
+    port_->Bind(wxEVT_TEXT, [this](wxCommandEvent&) { UpdatePreview(); });
+    reset_btn->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        host_->SetValue(wxString::FromUTF8(DefaultMcpHost));
+        port_->SetValue(DefaultMcpPort);
+        UpdatePreview();
+    });
+    copy_btn->Bind(wxEVT_BUTTON, [this, copy_btn](wxCommandEvent&) {
+        const auto value = endpoint_->GetValue();
+        if (value.empty()) return;
+        if (wxTheClipboard->Open()) {
+            wxTheClipboard->SetData(new wxTextDataObject(value));
+            wxTheClipboard->Close();
+            copy_btn->SetLabel(wxS("已复制"));
+        }
+    });
+    Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        try {
+            McpSettings updated;
+            updated.host = NormalizeMcpHost(host_->GetValue().ToStdString(wxConvUTF8));
+            const int port_val = port_->GetValue();
+            if (port_val < 1 || port_val > 65535) throw std::runtime_error("MCP 监听端口须为 1–65535");
+            updated.port = static_cast<std::uint16_t>(port_val);
+            ValidateMcpSettings(updated);
+            result_ = std::move(updated);
+            EndModal(wxID_OK);
+        } catch (const std::exception& error) {
+            wxMessageBox(wxString::FromUTF8(error.what()), wxS("MCP 设置无效"), wxOK | wxICON_WARNING, this);
+        }
+    }, wxID_OK);
+}
+
+void McpSettingsDialog::UpdatePreview() {
+    const auto raw_host = host_->GetValue().ToStdString(wxConvUTF8);
+    const int port_val = std::clamp(port_->GetValue(), 1, 65535);
+    try {
+        const auto normalized = NormalizeMcpHost(raw_host);
+        endpoint_->SetValue(wxString::FromUTF8(FormatMcpEndpoint(normalized, static_cast<std::uint16_t>(port_val))));
+        const bool loopback = IsLoopbackMcpHost(normalized);
+        wxString text;
+        if (loopback) {
+            notice_->SetForegroundColour(theme::TextSecondary());
+            text = wxS("当前为本机回环地址，仅允许本机进程访问。");
+        } else {
+            notice_->SetForegroundColour(wxColour(0xB4, 0x53, 0x09));
+            text = wxS("注意：非回环地址会允许局域网内其他设备访问 MCP 端点（当前接口无访问令牌），请确认网络环境可信。");
+        }
+        if (running_) {
+            text += wxS("\nMCP 服务正在运行，保存修改后将立即按新地址重启监听。");
+        }
+        notice_->SetLabel(text);
+    } catch (const std::exception& error) {
+        endpoint_->SetValue(wxEmptyString);
+        notice_->SetForegroundColour(wxColour(0xB9, 0x1C, 0x1C));
+        notice_->SetLabel(wxString::FromUTF8(error.what()));
+    }
+    notice_->Wrap(FromDIP(520));
+    Layout();
 }
 
 UpdateDialog::UpdateDialog(wxWindow* parent)

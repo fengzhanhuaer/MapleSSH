@@ -41,6 +41,7 @@ enum {
     IdRenameGroup,
     IdToggleSidebar,
     IdToggleMcp,
+    IdMcpSettings,
     IdToggleFiles,
     IdCheckUpdates
 };
@@ -146,6 +147,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     view->AppendSeparator();
     view->AppendCheckItem(IdToggleMcp, wxS("MCP 服务\tCtrl+Shift+M"));
     view->Check(IdToggleMcp, false);
+    view->Append(IdMcpSettings, wxS("MCP 服务设置…"));
 
     auto* help = new wxMenu;
     help->Append(IdCheckUpdates, wxS("检查 GitHub 更新…\tCtrl+Shift+U"));
@@ -348,6 +350,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { RenameSelectedGroup(); }, IdRenameGroup);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { ToggleSidebar(); }, IdToggleSidebar);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { ToggleMcp(); }, IdToggleMcp);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { ConfigureMcp(); }, IdMcpSettings);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { ToggleFiles(); }, IdToggleFiles);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { CheckForUpdates(); }, IdCheckUpdates);
     Bind(wxEVT_MENU, [this](wxCommandEvent&) { Settings(); }, IdSettings);
@@ -366,7 +369,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
         else if (event.GetId() == IdToggleMcp) event.Check(mcp_enabled_);
         else if (event.GetId() == IdToggleFiles) event.Check(files_visible_);
         else if (event.GetId() == IdCancel) event.Enable(job_ && job_->client);
-        else if ((event.GetId() >= IdNew && event.GetId() <= IdRestore) || event.GetId() == IdCredentials || event.GetId() == IdRenameGroup || event.GetId() == IdCheckUpdates) event.Enable(!job_);
+        else if ((event.GetId() >= IdNew && event.GetId() <= IdRestore) || event.GetId() == IdCredentials || event.GetId() == IdRenameGroup || event.GetId() == IdCheckUpdates || event.GetId() == IdMcpSettings) event.Enable(!job_);
     });
 
     tree_->Bind(wxEVT_TREE_ITEM_ACTIVATED, [this](wxTreeEvent& ev) {
@@ -682,10 +685,10 @@ void MainFrame::ToggleMcp() {
             mcp_enabled_ = false;
             SetStatusText(wxS("MCP 服务已关闭"), 0);
         } else {
-            mcp_server_->Start();
+            mcp_server_->Start(vault_.mcp.host, vault_.mcp.port);
             mcp_accepting_ = true;
             mcp_enabled_ = true;
-            SetStatusText(wxString::Format(wxS("MCP 服务已开启：http://127.0.0.1:%u/mcp"), mcp_server_->Port()), 0);
+            SetStatusText(wxString::FromUTF8("MCP 服务已开启：" + mcp_server_->EndpointUrl()), 0);
         }
         GetMenuBar()->Check(IdToggleMcp, mcp_enabled_);
     } catch (const std::exception& error) {
@@ -693,6 +696,36 @@ void MainFrame::ToggleMcp() {
         mcp_enabled_ = false;
         GetMenuBar()->Check(IdToggleMcp, false);
         ShowError(error);
+    }
+}
+
+void MainFrame::ConfigureMcp() {
+    if (job_) return;
+    McpSettingsDialog dialog(this, vault_.mcp, mcp_enabled_);
+    if (dialog.ShowModal() != wxID_OK) return;
+    const auto updated_mcp = dialog.Result();
+    const bool changed = (updated_mcp.host != vault_.mcp.host || updated_mcp.port != vault_.mcp.port);
+    if (!changed) return;
+    auto updated = vault_;
+    updated.mcp = updated_mcp;
+    Save(std::move(updated));
+    if (mcp_enabled_) {
+        try {
+            mcp_accepting_ = false;
+            CancelMcpApprovals();
+            mcp_server_->Stop();
+            mcp_server_->Start(updated_mcp.host, updated_mcp.port);
+            mcp_accepting_ = true;
+            SetStatusText(wxString::FromUTF8("MCP 服务已重启：" + mcp_server_->EndpointUrl()), 0);
+        } catch (const std::exception& error) {
+            mcp_accepting_ = false;
+            mcp_enabled_ = false;
+            GetMenuBar()->Check(IdToggleMcp, false);
+            SetStatusText(wxS("MCP 服务重启失败"), 0);
+            ShowError(error);
+        }
+    } else {
+        SetStatusText(wxString::FromUTF8("MCP 端点已保存：" + FormatMcpEndpoint(updated_mcp.host, updated_mcp.port)), 0);
     }
 }
 

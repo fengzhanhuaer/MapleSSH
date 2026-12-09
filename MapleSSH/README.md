@@ -14,11 +14,13 @@ Windows x64 原生 SSH 客户端初版，界面使用 wxWidgets，终端使用 l
 
 ## MCP 工具服务
 
-从“视图 → MCP 服务”开启后，MapleSSH 在本机 127.0.0.1 的 18542 端口提供 MCP Streamable HTTP 端点：
+从“视图 → MCP 服务”开启后，MapleSSH 默认在本机 127.0.0.1 的 18542 端口提供 MCP Streamable HTTP 端点：
 
     http://127.0.0.1:18542/mcp
 
-当前提供 list_sessions、get_session_status、connect_session、send_terminal_input、read_terminal_output 和 disconnect_session。connect_session 只接收已保存会话的 ID，使用本机凭据开始连接；首次连接可能需要在 MapleSSH 界面确认主机指纹。密码、私钥和主机指纹不会通过接口返回。关闭菜单项后立即停止监听。服务仅绑定回环地址，不接受局域网或公网连接。
+可在“视图 → MCP 服务设置…”中自定义监听 IP（如 `127.0.0.1`、`0.0.0.0`、`::1` 或本机网卡 IP）与端口（`1–65535`），并一键复制端点地址；若服务正在运行，保存修改后会按新地址自动重启监听。MCP 地址配置仅保存在本机 `config/vault.json`，不会上传到云端备份。
+
+当前提供 list_sessions、get_session_status、connect_session、send_terminal_input、read_terminal_output 和 disconnect_session。connect_session 只接收已保存会话的 ID，使用本机凭据开始连接；首次连接可能需要在 MapleSSH 界面确认主机指纹。密码、私钥和主机指纹不会通过接口返回。关闭菜单项后立即停止监听。默认仅绑定回环地址；如改为非回环 IP（例如 `0.0.0.0` 或局域网 IP），请注意当前接口没有访问令牌，仅在受信任网络环境使用。
 
 另提供 5 个异步文件工具（共 11 个工具）：
 

@@ -1,5 +1,7 @@
 #include "mcp_server.hpp"
+#include "model.hpp"
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -13,6 +15,37 @@
 #include <chrono>
 
 namespace maple {
+std::vector<std::string> LocalMcpBindAddresses() {
+    static std::once_flag initialized;
+    std::call_once(initialized, [] {
+        WSADATA data{};
+        WSAStartup(MAKEWORD(2, 2), &data);
+    });
+    std::vector<std::string> list{"127.0.0.1", "0.0.0.0", "::1"};
+    auto add_unique = [&](const std::string& ip) {
+        if (!ip.empty() && std::find(list.begin(), list.end(), ip) == list.end()) list.push_back(ip);
+    };
+    char hostname[256]{};
+    if (gethostname(hostname, sizeof(hostname) - 1) == 0) {
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* result = nullptr;
+        if (getaddrinfo(hostname, nullptr, &hints, &result) == 0 && result) {
+            for (auto* p = result; p != nullptr; p = p->ai_next) {
+                if (p->ai_family == AF_INET) {
+                    char buf[INET_ADDRSTRLEN]{};
+                    const auto* addr = reinterpret_cast<const sockaddr_in*>(p->ai_addr);
+                    if (inet_ntop(AF_INET, &addr->sin_addr, buf, sizeof(buf))) {
+                        add_unique(buf);
+                    }
+                }
+            }
+            freeaddrinfo(result);
+        }
+    }
+    return list;
+}
 namespace {
 using Json = nlohmann::json;
 constexpr auto InvalidSocket = static_cast<std::uintptr_t>(-1);
@@ -21,9 +54,15 @@ std::string Lower(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return value;
 }
-bool AllowedOrigin(const std::string& origin) {
+bool AllowedOrigin(const std::string& origin, const std::string& bound_host) {
     if (origin.empty()) return true;
-    for (const auto prefix : {std::string("http://localhost"), std::string("http://127.0.0.1")}) {
+    std::vector<std::string> allowed{"http://localhost", "http://127.0.0.1", "http://[::1]"};
+    if (!bound_host.empty() && bound_host != "0.0.0.0" && bound_host != "::") {
+        std::string host = bound_host;
+        if (host.find(':') != std::string::npos && !host.starts_with("[")) host = "[" + host + "]";
+        allowed.push_back("http://" + host);
+    }
+    for (const auto& prefix : allowed) {
         if (origin == prefix) return true;
         if (origin.starts_with(prefix + ":")) {
             const auto port = origin.substr(prefix.size() + 1);
@@ -109,18 +148,68 @@ McpServer::McpServer(Callbacks callbacks) : callbacks_(std::move(callbacks)) {
 }
 McpServer::~McpServer() { Stop(); }
 void McpServer::Start(std::uint16_t port) {
+    Start(DefaultMcpHost, port);
+}
+void McpServer::Start(std::string host, std::uint16_t port) {
     if (running_) return;
-    const SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    const auto normalized_host = NormalizeMcpHost(host);
+    in_addr addr4{};
+    in6_addr addr6{};
+    const bool is_ipv4 = inet_pton(AF_INET, normalized_host.c_str(), &addr4) == 1;
+    const bool is_ipv6 = !is_ipv4 && inet_pton(AF_INET6, normalized_host.c_str(), &addr6) == 1;
+    if (!is_ipv4 && !is_ipv6) throw std::runtime_error("MCP 监听 IP 无效：" + normalized_host);
+
+    const SOCKET listener = socket(is_ipv4 ? AF_INET : AF_INET6, SOCK_STREAM, IPPROTO_TCP);
     if (listener == INVALID_SOCKET) throw std::runtime_error("无法创建 MCP 监听套接字");
-    sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(port); address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     const BOOL exclusive = TRUE;
     setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
-    if (bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR || listen(listener, SOMAXCONN) == SOCKET_ERROR) {
-        closesocket(listener); throw std::runtime_error("MCP 端口已被占用，无法启动服务");
+
+    int bind_result = SOCKET_ERROR;
+    if (is_ipv4) {
+        sockaddr_in address{};
+        address.sin_family = AF_INET;
+        address.sin_port = htons(port);
+        address.sin_addr = addr4;
+        bind_result = bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+    } else {
+        sockaddr_in6 address{};
+        address.sin6_family = AF_INET6;
+        address.sin6_port = htons(port);
+        address.sin6_addr = addr6;
+        bind_result = bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
     }
-    sockaddr_in actual{}; int actual_size = sizeof(actual); getsockname(listener, reinterpret_cast<sockaddr*>(&actual), &actual_size);
-    listen_socket_ = static_cast<std::uintptr_t>(listener); port_ = ntohs(actual.sin_port); running_ = true; stopping_ = false;
+    if (bind_result == SOCKET_ERROR || listen(listener, SOMAXCONN) == SOCKET_ERROR) {
+        const int err = WSAGetLastError();
+        closesocket(listener);
+        if (err == WSAEADDRINUSE) {
+            throw std::runtime_error("MCP 端口 " + std::to_string(port) + " 已被占用，请更换端口");
+        }
+        if (err == WSAEADDRNOTAVAIL) {
+            throw std::runtime_error("无法绑定到本机 IP " + normalized_host + "，请检查该地址是否属于本机网卡");
+        }
+        if (err == WSAEACCES) {
+            throw std::runtime_error("无权限绑定到 " + FormatMcpEndpoint(normalized_host, port) + "（端口受系统保留或被安全策略阻止）");
+        }
+        throw std::runtime_error("无法启动 MCP 服务（错误码 " + std::to_string(err) + "）");
+    }
+
+    std::uint16_t actual_port = port;
+    if (is_ipv4) {
+        sockaddr_in actual{}; int actual_size = sizeof(actual);
+        if (getsockname(listener, reinterpret_cast<sockaddr*>(&actual), &actual_size) == 0) actual_port = ntohs(actual.sin_port);
+    } else {
+        sockaddr_in6 actual{}; int actual_size = sizeof(actual);
+        if (getsockname(listener, reinterpret_cast<sockaddr*>(&actual), &actual_size) == 0) actual_port = ntohs(actual.sin6_port);
+    }
+    listen_socket_ = static_cast<std::uintptr_t>(listener);
+    host_ = normalized_host;
+    port_ = actual_port;
+    running_ = true;
+    stopping_ = false;
     worker_ = std::jthread([this](std::stop_token stop) { Run(stop); });
+}
+std::string McpServer::EndpointUrl() const {
+    return FormatMcpEndpoint(host_.empty() ? std::string(DefaultMcpHost) : host_, port_);
 }
 void McpServer::Stop() {
     stopping_ = true;
@@ -171,7 +260,7 @@ void McpServer::HandleClient(std::uintptr_t raw_client) {
             const auto response = HttpResponse(method == "GET" ? 405 : 404, method == "GET" ? "Method Not Allowed" : "Not Found", "{\"error\":\"MCP endpoint requires POST /mcp\"}");
             SendAll(client, response, stopping_); return;
         }
-        if (!AllowedOrigin(headers["origin"])) {
+        if (!AllowedOrigin(headers["origin"], host_)) {
             const auto response = HttpResponse(403, "Forbidden", "{\"error\":\"invalid Origin\"}"); SendAll(client, response, stopping_); return;
         }
         if (headers.contains("content-length")) {

@@ -81,7 +81,15 @@ int main() {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         const auto started = std::chrono::steady_clock::now(); server.Stop(); closesocket(idle);
         Require(std::chrono::steady_clock::now() - started < std::chrono::seconds(2), "MCP stop blocked on idle client");
-        server.Start(0); server.Stop();
+        server.Start("127.0.0.1", 0);
+        Require(server.Host() == "127.0.0.1" && server.Port() != 0 && server.EndpointUrl() == ("http://127.0.0.1:" + std::to_string(server.Port()) + "/mcp"), "MCP custom bind endpoint mismatch");
+        response = Post(server.Port(), {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "ping"}});
+        Require(response.status == 200, "MCP custom bind ping failed");
+        server.Stop();
+        bool invalid_host_rejected = false;
+        try { server.Start("invalid-host", 0); } catch (const std::exception&) { invalid_host_rejected = true; }
+        Require(invalid_host_rejected, "MCP accepted invalid bind host");
+        Require(!LocalMcpBindAddresses().empty() && LocalMcpBindAddresses().front() == "127.0.0.1", "LocalMcpBindAddresses missing loopback");
         std::cout << "MCP file tool discovery and HTTP lifecycle PASS\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what(); return 1; }

@@ -8,6 +8,8 @@ namespace maple {
 inline constexpr std::size_t MaxFileBytes = 32 * 1024 * 1024;
 inline constexpr int DefaultMaxBackups = 10;
 inline constexpr int MaxBackupLimit = 100;
+inline constexpr const char* DefaultMcpHost = "127.0.0.1";
+inline constexpr std::uint16_t DefaultMcpPort = 18542;
 enum class AuthMethod { Password, PrivateKey };
 enum class SessionProtocol { Ssh, Serial };
 struct Credential {
@@ -45,6 +47,10 @@ struct WebDavSettings {
     std::string directory = "MapleSSH";
     int max_backups = DefaultMaxBackups;
 };
+struct McpSettings {
+    std::string host = DefaultMcpHost;
+    std::uint16_t port = DefaultMcpPort;
+};
 struct QuickCommand {
     std::string id;
     std::string name;
@@ -54,12 +60,17 @@ struct Vault {
     std::vector<Session> sessions;
     std::vector<Credential> credentials;
     WebDavSettings webdav;
+    McpSettings mcp;
     std::vector<QuickCommand> quick_commands;
 };
 void ValidateSessions(const std::vector<Session>& sessions);
 void ValidateCredentials(const std::vector<Credential>& credentials);
 void ValidateQuickCommands(const std::vector<QuickCommand>& commands);
 void ValidateCatalog(const Vault& vault);
+std::string NormalizeMcpHost(std::string_view host);
+bool IsLoopbackMcpHost(std::string_view host);
+void ValidateMcpSettings(const McpSettings& settings, bool allow_ephemeral_port = false);
+std::string FormatMcpEndpoint(std::string_view host, std::uint16_t port);
 const Credential& FindCredential(const Vault& vault, std::string_view id);
 void RemoveCredential(Vault& vault, std::string_view id);
 Vault RenameGroup(const Vault& vault, std::string_view previous, std::string_view updated);

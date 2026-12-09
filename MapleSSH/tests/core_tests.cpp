@@ -41,16 +41,27 @@ int main(int argc, char** argv) {
             vault.credentials.push_back(ExampleCredential());
             vault.sessions.push_back(Example());
             vault.webdav = {"https://example.test/dav/", "webdav-user", "webdav-secret", "MapleSSH", 25};
+            vault.mcp = {"0.0.0.0", 19001};
             const auto restored = ParseVault(SerializeVault(vault));
             Require(restored.sessions.at(0).name == "开发板", "unicode session name lost");
             Require(restored.sessions.at(0).port == 35520, "port lost");
             Require(restored.webdav.password == "webdav-secret", "local credential lost");
             Require(restored.webdav.max_backups == 25, "webdav max_backups lost");
+            Require(restored.mcp.host == "0.0.0.0" && restored.mcp.port == 19001, "mcp settings lost");
+            Require(NormalizeMcpHost(" localhost ") == "127.0.0.1", "localhost normalization failed");
+            Require(NormalizeMcpHost("[::1]") == "::1", "ipv6 bracket normalization failed");
+            Require(IsLoopbackMcpHost("127.0.0.1") && IsLoopbackMcpHost("::1") && !IsLoopbackMcpHost("0.0.0.0"), "loopback detection failed");
+            Require(FormatMcpEndpoint("::1", 18542) == "http://[::1]:18542/mcp", "ipv6 endpoint format failed");
             auto invalid_limit = vault;
             invalid_limit.webdav.max_backups = 0;
             Rejects([&] { SerializeVault(invalid_limit); });
             invalid_limit.webdav.max_backups = MaxBackupLimit + 1;
             Rejects([&] { SerializeVault(invalid_limit); });
+            auto invalid_mcp = vault;
+            invalid_mcp.mcp.host = "not-an-ip";
+            Rejects([&] { SerializeVault(invalid_mcp); });
+            invalid_mcp.mcp = {"127.0.0.1", 0};
+            Rejects([&] { SerializeVault(invalid_mcp); });
         }},
         {"backup_whitelist", [] {
             Vault vault;
@@ -65,6 +76,7 @@ int main(int argc, char** argv) {
             Require(payload.find(vault.credentials.at(0).private_key) != std::string::npos, "private key content omitted");
             Require(payload.find(vault.credentials.at(0).passphrase) != std::string::npos, "key passphrase omitted");
             Require(payload.find("webdav") == std::string::npos, "backup includes WebDAV settings");
+            Require(payload.find("\"mcp\"") == std::string::npos, "backup includes MCP settings");
             Require(payload.find("fingerprint") == std::string::npos, "backup includes fingerprint");
             Require(payload.find("known_hosts") == std::string::npos, "backup includes host trust");
             Require(ParseBackup(payload).credentials.at(0).private_key == vault.credentials.at(0).private_key, "backup not restorable");
