@@ -75,6 +75,25 @@ const Credential& FindCredential(const Vault& vault, std::string_view id);
 void RemoveCredential(Vault& vault, std::string_view id);
 Vault RenameGroup(const Vault& vault, std::string_view previous, std::string_view updated);
 Session MakeSessionCopy(const Vault& vault, const Session& source);
+struct CatalogSectionDiff {
+    std::size_t local_count = 0;
+    std::size_t backup_count = 0;
+    std::vector<std::string> added;
+    std::vector<std::string> removed;
+    std::vector<std::string> modified;
+    std::size_t unchanged = 0;
+    bool HasChanges() const { return !added.empty() || !removed.empty() || !modified.empty(); }
+};
+struct RestoreDiff {
+    CatalogSectionDiff sessions;
+    CatalogSectionDiff credentials;
+    CatalogSectionDiff quick_commands;
+    bool HasChanges() const {
+        return sessions.HasChanges() || credentials.HasChanges() || quick_commands.HasChanges();
+    }
+};
+RestoreDiff CompareVaultsForRestore(const Vault& local, const Vault& backup);
+std::string FormatRestoreDiffReport(const RestoreDiff& diff, std::size_t max_items_per_group = 30);
 std::string SerializeVault(const Vault& vault);
 Vault ParseVault(std::string_view text);
 std::string SerializeBackup(const Vault& vault);

@@ -285,6 +285,170 @@ Session MakeSessionCopy(const Vault& vault, const Session& source) {
     copy.name = trim_utf8(base, 240) + " - 副本";
     return copy;
 }
+namespace {
+std::string SessionSummaryLabel(const Session& s) {
+    std::string label;
+    if (!s.group.empty()) label += "[" + s.group + "] ";
+    label += s.name;
+    if (s.protocol == SessionProtocol::Serial) {
+        label += " (" + s.serial_port + " · " + std::to_string(s.baud_rate) + ")";
+    } else {
+        label += " (" + s.host + (s.port != 22 ? (":" + std::to_string(s.port)) : "") + ")";
+    }
+    return label;
+}
+bool SessionEqual(const Session& a, const Session& b) {
+    return a.id == b.id && a.name == b.name && a.group == b.group && a.protocol == b.protocol &&
+        a.host == b.host && a.port == b.port && a.credential_id == b.credential_id && a.timeout_seconds == b.timeout_seconds &&
+        a.serial_port == b.serial_port && a.baud_rate == b.baud_rate && a.data_bits == b.data_bits &&
+        a.parity == b.parity && a.stop_bits == b.stop_bits && a.flow_control == b.flow_control &&
+        a.serial_auto_login == b.serial_auto_login && a.serial_username == b.serial_username && a.serial_password == b.serial_password;
+}
+std::string SessionChangeDetail(const Session& local, const Session& backup) {
+    std::vector<std::string> parts;
+    if (local.protocol != backup.protocol) parts.push_back("协议类型");
+    if (local.name != backup.name) parts.push_back("名称");
+    if (local.group != backup.group) parts.push_back("分组");
+    if (local.protocol == SessionProtocol::Ssh && backup.protocol == SessionProtocol::Ssh) {
+        if (local.host != backup.host || local.port != backup.port) parts.push_back("地址/端口");
+        if (local.credential_id != backup.credential_id) parts.push_back("登录凭据");
+        if (local.timeout_seconds != backup.timeout_seconds) parts.push_back("超时");
+    } else if (local.protocol == SessionProtocol::Serial && backup.protocol == SessionProtocol::Serial) {
+        if (local.serial_port != backup.serial_port || local.baud_rate != backup.baud_rate ||
+            local.data_bits != backup.data_bits || local.parity != backup.parity ||
+            local.stop_bits != backup.stop_bits || local.flow_control != backup.flow_control) parts.push_back("串口参数");
+        if (local.serial_auto_login != backup.serial_auto_login ||
+            local.serial_username != backup.serial_username ||
+            local.serial_password != backup.serial_password) parts.push_back("自动登录");
+    }
+    std::string detail;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i) detail += "、";
+        detail += parts[i];
+    }
+    return detail.empty() ? std::string("配置已变更") : (detail + "已变更");
+}
+std::string CredentialSummaryLabel(const Credential& c) {
+    return c.name + " (" + c.username + " · " + (c.auth == AuthMethod::Password ? "密码" : "私钥") + ")";
+}
+bool CredentialEqual(const Credential& a, const Credential& b) {
+    return a.id == b.id && a.name == b.name && a.username == b.username && a.auth == b.auth &&
+        a.password == b.password && a.private_key == b.private_key && a.passphrase == b.passphrase;
+}
+std::string CredentialChangeDetail(const Credential& local, const Credential& backup) {
+    std::vector<std::string> parts;
+    if (local.name != backup.name) parts.push_back("名称");
+    if (local.username != backup.username) parts.push_back("用户名");
+    if (local.auth != backup.auth) parts.push_back("认证方式");
+    if (local.password != backup.password) parts.push_back("密码");
+    if (local.private_key != backup.private_key || local.passphrase != backup.passphrase) parts.push_back("私钥/口令");
+    std::string detail;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i) detail += "、";
+        detail += parts[i];
+    }
+    return detail.empty() ? std::string("内容已变更") : (detail + "已变更");
+}
+void AppendSectionReport(std::string& out, const char* title, const CatalogSectionDiff& sec, std::size_t max_items) {
+    out += "【" + std::string(title) + "】本地 " + std::to_string(sec.local_count) + " 条 → 备份 " + std::to_string(sec.backup_count) + " 条";
+    if (!sec.HasChanges()) {
+        out += "（无差异）\r\n\r\n";
+        return;
+    }
+    out += "（新增 +" + std::to_string(sec.added.size())
+        + "，修改 ~" + std::to_string(sec.modified.size())
+        + "，移除 -" + std::to_string(sec.removed.size())
+        + "，未变 " + std::to_string(sec.unchanged) + "）\r\n";
+    auto dump_list = [&](const char* prefix, const std::vector<std::string>& items) {
+        const std::size_t limit = std::min(items.size(), max_items);
+        for (std::size_t i = 0; i < limit; ++i) {
+            out += "  ";
+            out += prefix;
+            out += items[i];
+            out += "\r\n";
+        }
+        if (items.size() > limit) {
+            out += "  … 其余 " + std::to_string(items.size() - limit) + " 项\r\n";
+        }
+    };
+    dump_list("- [移除] ", sec.removed);
+    dump_list("~ [覆盖] ", sec.modified);
+    dump_list("+ [新增] ", sec.added);
+    out += "\r\n";
+}
+} // namespace
+RestoreDiff CompareVaultsForRestore(const Vault& local, const Vault& backup) {
+    RestoreDiff diff;
+    diff.sessions.local_count = local.sessions.size();
+    diff.sessions.backup_count = backup.sessions.size();
+    diff.credentials.local_count = local.credentials.size();
+    diff.credentials.backup_count = backup.credentials.size();
+    diff.quick_commands.local_count = local.quick_commands.size();
+    diff.quick_commands.backup_count = backup.quick_commands.size();
+
+    // Sessions
+    for (const auto& b : backup.sessions) {
+        const auto it = std::find_if(local.sessions.begin(), local.sessions.end(), [&](const auto& l) { return l.id == b.id; });
+        if (it == local.sessions.end()) {
+            diff.sessions.added.push_back(SessionSummaryLabel(b));
+        } else if (SessionEqual(*it, b)) {
+            ++diff.sessions.unchanged;
+        } else {
+            diff.sessions.modified.push_back(SessionSummaryLabel(b) + " — " + SessionChangeDetail(*it, b));
+        }
+    }
+    for (const auto& l : local.sessions) {
+        const auto it = std::find_if(backup.sessions.begin(), backup.sessions.end(), [&](const auto& b) { return b.id == l.id; });
+        if (it == backup.sessions.end()) diff.sessions.removed.push_back(SessionSummaryLabel(l));
+    }
+
+    // Credentials
+    for (const auto& b : backup.credentials) {
+        const auto it = std::find_if(local.credentials.begin(), local.credentials.end(), [&](const auto& l) { return l.id == b.id; });
+        if (it == local.credentials.end()) {
+            diff.credentials.added.push_back(CredentialSummaryLabel(b));
+        } else if (CredentialEqual(*it, b)) {
+            ++diff.credentials.unchanged;
+        } else {
+            diff.credentials.modified.push_back(CredentialSummaryLabel(b) + " — " + CredentialChangeDetail(*it, b));
+        }
+    }
+    for (const auto& l : local.credentials) {
+        const auto it = std::find_if(backup.credentials.begin(), backup.credentials.end(), [&](const auto& b) { return b.id == l.id; });
+        if (it == backup.credentials.end()) diff.credentials.removed.push_back(CredentialSummaryLabel(l));
+    }
+
+    // Quick commands
+    for (const auto& b : backup.quick_commands) {
+        const auto it = std::find_if(local.quick_commands.begin(), local.quick_commands.end(), [&](const auto& l) { return l.id == b.id; });
+        if (it == local.quick_commands.end()) {
+            diff.quick_commands.added.push_back(b.name);
+        } else if (it->name == b.name && it->command == b.command) {
+            ++diff.quick_commands.unchanged;
+        } else {
+            std::string detail = (it->name != b.name && it->command != b.command) ? "名称与命令已变更"
+                : (it->name != b.name ? ("原名“" + it->name + "”") : "命令内容已变更");
+            diff.quick_commands.modified.push_back(b.name + " — " + detail);
+        }
+    }
+    for (const auto& l : local.quick_commands) {
+        const auto it = std::find_if(backup.quick_commands.begin(), backup.quick_commands.end(), [&](const auto& b) { return b.id == l.id; });
+        if (it == backup.quick_commands.end()) diff.quick_commands.removed.push_back(l.name);
+    }
+
+    return diff;
+}
+std::string FormatRestoreDiffReport(const RestoreDiff& diff, std::size_t max_items_per_group) {
+    std::string out;
+    if (!diff.HasChanges()) {
+        out = "云端备份与当前本地数据完全一致，执行恢复不会产生任何变更。\r\n\r\n";
+    }
+    AppendSectionReport(out, "会话", diff.sessions, max_items_per_group);
+    AppendSectionReport(out, "凭据", diff.credentials, max_items_per_group);
+    AppendSectionReport(out, "快捷命令", diff.quick_commands, max_items_per_group);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
+    return out;
+}
 std::string NormalizeMcpHost(std::string_view host) {
     const auto first = host.find_first_not_of(" \t\r\n");
     if (first == std::string_view::npos) throw std::runtime_error("MCP 监听 IP 不能为空");

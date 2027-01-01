@@ -129,6 +129,10 @@ private:
     void PollDelete(wxTimerEvent& event);
     void CancelOrClose();
 };
+class RestoreConfirmDialog : public wxDialog {
+public:
+    RestoreConfirmDialog(wxWindow* parent, const std::string& backup_name, const Vault& local, const Vault& backup);
+};
 class McpSettingsDialog : public wxDialog {
 public:
     McpSettingsDialog(wxWindow* parent, McpSettings initial, bool running);

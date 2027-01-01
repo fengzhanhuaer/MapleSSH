@@ -1395,9 +1395,8 @@ void MainFrame::CompleteJob() {
             break;
         }
         case JobKind::Download: {
-            const auto message = wxString::Format(wxS("备份含 %zu 条会话、%zu 条凭据、%zu 条快捷命令。\n将替换当前会话、凭据和快捷命令列表，并先保留本机副本。\n本机指纹、WebDAV 设置和已打开连接保持不变。继续？"),
-                completed->restored.sessions.size(), completed->restored.credentials.size(), completed->restored.quick_commands.size());
-            if (wxMessageBox(message, wxS("确认恢复"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, this) != wxYES) break;
+            RestoreConfirmDialog confirm(this, completed->name, vault_, completed->restored);
+            if (confirm.ShowModal() != wxID_OK) break;
             auto updated = vault_;
             updated.sessions = std::move(completed->restored.sessions);
             updated.credentials = std::move(completed->restored.credentials);

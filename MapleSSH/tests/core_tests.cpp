@@ -80,6 +80,36 @@ int main(int argc, char** argv) {
             Require(payload.find("fingerprint") == std::string::npos, "backup includes fingerprint");
             Require(payload.find("known_hosts") == std::string::npos, "backup includes host trust");
             Require(ParseBackup(payload).credentials.at(0).private_key == vault.credentials.at(0).private_key, "backup not restorable");
+
+            // Restore diff comparison & secret redaction check
+            const auto identical = CompareVaultsForRestore(vault, vault);
+            Require(!identical.HasChanges() && identical.sessions.unchanged == 1 && identical.credentials.unchanged == 1, "identical vaults reported diff");
+            Vault local = vault;
+            Session local_only = Example();
+            local_only.id = "local-only"; local_only.name = "仅本地主机"; local_only.host = "10.0.0.9";
+            local.sessions.push_back(local_only);
+            local.quick_commands.push_back({"qc-1", "看状态", "uptime"});
+
+            Vault backup = vault;
+            backup.sessions.at(0).port = 2222;
+            backup.credentials.at(0).password = "super-secret-backup-pw";
+            Session added_serial;
+            added_serial.id = "ser-backup"; added_serial.name = "开发板串口"; added_serial.protocol = SessionProtocol::Serial;
+            added_serial.serial_port = "COM20"; added_serial.baud_rate = 1500000;
+            added_serial.serial_auto_login = true; added_serial.serial_username = "root"; added_serial.serial_password = "serial-secret-pw";
+            backup.sessions.push_back(added_serial);
+            backup.quick_commands.push_back({"qc-1", "看状态", "uptime -p"});
+
+            const auto diff = CompareVaultsForRestore(local, backup);
+            Require(diff.HasChanges(), "diff missed changes");
+            Require(diff.sessions.added.size() == 1 && diff.sessions.removed.size() == 1 && diff.sessions.modified.size() == 1, "session diff counts wrong");
+            Require(diff.credentials.modified.size() == 1 && diff.quick_commands.modified.size() == 1, "credential/quick_command diff counts wrong");
+            const auto report = FormatRestoreDiffReport(diff, 10);
+            Require(report.find("仅本地主机") != std::string::npos && report.find("开发板串口") != std::string::npos, "report missing session names");
+            Require(report.find("super-secret-backup-pw") == std::string::npos, "report leaked SSH password");
+            Require(report.find("private-key-content-sentinel") == std::string::npos, "report leaked private key");
+            Require(report.find("key-passphrase-sentinel") == std::string::npos, "report leaked passphrase");
+            Require(report.find("serial-secret-pw") == std::string::npos, "report leaked serial password");
         }},
         {"invalid_models", [] {
             auto session = Example();

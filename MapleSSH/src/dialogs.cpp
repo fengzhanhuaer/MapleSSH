@@ -619,6 +619,72 @@ void BackupManagerDialog::CancelOrClose() {
     status_->SetLabel(wxS("正在取消删除，请稍候…"));
 }
 
+RestoreConfirmDialog::RestoreConfirmDialog(wxWindow* parent, const std::string& backup_name, const Vault& local, const Vault& backup)
+    : wxDialog(parent, wxID_ANY, wxS("确认恢复 — 本地与备份差异对比"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER) {
+    const auto diff = CompareVaultsForRestore(local, backup);
+    const auto labels = BackupLabels({backup_name});
+    const auto display_time = labels.empty() ? backup_name : labels.front();
+
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+
+    auto* header = new wxStaticText(this, wxID_ANY,
+        wxString::Format(wxS("目标备份：%s    （%s）"), wxString::FromUTF8(display_time), wxString::FromUTF8(backup_name)));
+    wxFont header_font = header->GetFont();
+    header_font.MakeBold();
+    header->SetFont(header_font);
+    layout->Add(header, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+
+    const std::size_t total_removed = diff.sessions.removed.size() + diff.credentials.removed.size() + diff.quick_commands.removed.size();
+    const std::size_t total_added = diff.sessions.added.size() + diff.credentials.added.size() + diff.quick_commands.added.size();
+    const std::size_t total_modified = diff.sessions.modified.size() + diff.credentials.modified.size() + diff.quick_commands.modified.size();
+
+    wxString summary_text;
+    wxColour summary_color = theme::TextPrimary();
+    if (!diff.HasChanges()) {
+        summary_text = wxS("该备份与当前本地数据完全一致，无需覆盖（恢复不会改变任何会话、凭据或快捷命令）。");
+        summary_color = wxColour(0x04, 0x78, 0x57);
+    } else if (total_removed > 0) {
+        summary_text = wxString::Format(
+            wxS("注意：本次恢复将移除本地的 %zu 项数据（会话 -%zu、凭据 -%zu、快捷命令 -%zu），同时新增 +%zu 项、覆盖 ~%zu 项。请核对下方明细，防止误操作！"),
+            total_removed, diff.sessions.removed.size(), diff.credentials.removed.size(), diff.quick_commands.removed.size(),
+            total_added, total_modified);
+        summary_color = wxColour(0xB9, 0x1C, 0x1C);
+    } else {
+        summary_text = wxString::Format(
+            wxS("变更摘要：将新增 +%zu 项、覆盖修改 ~%zu 项，不会移除任何本地现有条目。请核对下方明细后确认。"),
+            total_added, total_modified);
+        summary_color = wxColour(0xB4, 0x53, 0x09);
+    }
+    auto* summary = new wxStaticText(this, wxID_ANY, summary_text);
+    summary->SetForegroundColour(summary_color);
+    summary->Wrap(FromDIP(600));
+    layout->Add(summary, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+
+    auto* report = new wxTextCtrl(this, wxID_ANY, wxString::FromUTF8(FormatRestoreDiffReport(diff, 30)),
+        wxDefaultPosition, FromDIP(wxSize(620, 270)), wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP | wxHSCROLL);
+    report->SetFont(wxFont(wxFontInfo(9).FaceName("Microsoft YaHei UI")));
+    layout->Add(report, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+
+    auto* note = new wxStaticText(this, wxID_ANY,
+        wxS("安全说明：确认恢复前会自动保存一份本机备份副本（config/vault.before-restore.*.json）。\n本机主机指纹、WebDAV 设置、MCP 监听地址以及已打开的连接均保持不变；上方对比不展示任何明文密码或私钥。"));
+    note->SetForegroundColour(theme::TextSecondary());
+    note->Wrap(FromDIP(600));
+    layout->Add(note, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
+
+    auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+    buttons->AddStretchSpacer();
+    auto* confirm_btn = new wxButton(this, wxID_OK, diff.HasChanges() ? wxS("确认覆盖恢复") : wxS("仍然恢复"));
+    auto* cancel_btn = new wxButton(this, wxID_CANCEL, wxS("取消"));
+    cancel_btn->SetDefault();
+    buttons->Add(confirm_btn, 0, wxRIGHT, 8);
+    buttons->Add(cancel_btn, 0);
+    layout->Add(buttons, 0, wxEXPAND | wxALL, 16);
+
+    SetSizerAndFit(layout);
+    SetMinSize(FromDIP(wxSize(660, 440)));
+    cancel_btn->SetFocus();
+}
+
 McpSettingsDialog::McpSettingsDialog(wxWindow* parent, McpSettings initial, bool running)
     : wxDialog(parent, wxID_ANY, wxS("MCP 服务设置"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
       result_(std::move(initial)), running_(running) {
