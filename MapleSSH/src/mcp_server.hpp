@@ -1,11 +1,14 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <mutex>
 #include <vector>
 
 namespace maple {
@@ -23,6 +26,7 @@ public:
     };
     explicit McpServer(Callbacks callbacks);
     ~McpServer();
+    void SetLogPath(std::filesystem::path log_path);
     void Start(std::uint16_t port = 18542);
     void Start(std::string host, std::uint16_t port = 18542);
     void Stop();
@@ -31,9 +35,15 @@ public:
     std::uint16_t Port() const { return port_; }
     std::string EndpointUrl() const;
 private:
+    struct ClientWorker {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> finished;
+    };
     void Run(std::stop_token stop);
-    void HandleClient(std::uintptr_t client);
-    std::string HandleMessage(std::string_view body);
+    void ReapFinishedWorkers();
+    void HandleClient(std::uintptr_t client, std::string peer);
+    std::string HandleMessage(std::string_view body, std::string& rpc_method, std::string& tool_name);
+    void LogLine(std::string_view message);
     Callbacks callbacks_;
     std::jthread worker_;
     std::atomic<std::uintptr_t> listen_socket_{static_cast<std::uintptr_t>(-1)};
@@ -42,7 +52,10 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{true};
     std::mutex client_mutex_;
-    std::uintptr_t client_socket_ = static_cast<std::uintptr_t>(-1);
+    std::set<std::uintptr_t> active_clients_;
+    std::vector<ClientWorker> client_workers_;
+    std::mutex log_mutex_;
+    std::filesystem::path log_path_;
 };
 }
 

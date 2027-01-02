@@ -312,6 +312,7 @@ MainFrame::MainFrame(Storage storage, Vault vault, std::function<void(std::files
         [this](std::string_view id) { return McpConnect(id); },
         [this](std::string_view tool, std::string_view arguments) { return McpFiles(tool, arguments); }
     });
+    mcp_server_->SetLogPath(storage_.Directory() / "mcp.log");
 
     BuildTree();
 
@@ -755,7 +756,7 @@ std::string MainFrame::InvokeMcpUi(std::function<std::string()> work) {
         if (!pending || pending->cancelled || !mcp_accepting_) return;
         try { pending->result.set_value(work()); } catch (...) { pending->result.set_exception(std::current_exception()); }
     });
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
     while (future.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
         if (!mcp_accepting_ || std::chrono::steady_clock::now() >= deadline) {
             request->cancelled = true;
@@ -1388,14 +1389,14 @@ void MainFrame::CompleteJob() {
         }
         case JobKind::List: {
             if (completed->names.empty()) { wxMessageBox(wxS("该目录没有 MapleSSH 备份"), wxS("管理云端备份"), wxOK | wxICON_INFORMATION, this); break; }
-            BackupManagerDialog dialog(this, vault_.webdav, completed->names);
+            BackupManagerDialog dialog(this, vault_.webdav, completed->names, storage_.LastModifiedUnixSeconds(), vault_.schema_version);
             if (dialog.ShowModal() == wxID_OK && !dialog.SelectedBackup().empty()) {
                 StartDownload(dialog.SelectedBackup());
             }
             break;
         }
         case JobKind::Download: {
-            RestoreConfirmDialog confirm(this, completed->name, vault_, completed->restored);
+            RestoreConfirmDialog confirm(this, completed->name, vault_, completed->restored, storage_.LastModifiedUnixSeconds());
             if (confirm.ShowModal() != wxID_OK) break;
             auto updated = vault_;
             updated.sessions = std::move(completed->restored.sessions);

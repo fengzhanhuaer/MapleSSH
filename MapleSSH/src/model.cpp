@@ -88,6 +88,7 @@ Vault ReadCatalog(const Json& object, std::string_view type, bool local) {
     }
     ExactFields(object, fields);
     Vault vault;
+    vault.schema_version = object.at("version").get<int>();
     if (object.at("version") == 3) {
         const auto& commands = object.at("quick_commands");
         if (!commands.is_array() || commands.size() > 200) throw std::runtime_error("快捷命令列表无效或超过 200 条");

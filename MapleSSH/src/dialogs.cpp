@@ -467,9 +467,11 @@ void WebDavDialog::CancelTest() {
     test_status_->SetLabel(wxS("正在取消测试，请稍候…"));
 }
 
-BackupManagerDialog::BackupManagerDialog(wxWindow* parent, WebDavSettings settings, std::vector<std::string> names)
+BackupManagerDialog::BackupManagerDialog(wxWindow* parent, WebDavSettings settings, std::vector<std::string> names,
+    std::optional<std::int64_t> local_modified_unix, int local_schema_version)
     : wxDialog(parent, wxID_ANY, wxS("管理云端备份与恢复"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER),
-      settings_(std::move(settings)), names_(std::move(names)), timer_(this) {
+      settings_(std::move(settings)), names_(std::move(names)),
+      local_modified_unix_(local_modified_unix), local_schema_version_(local_schema_version), timer_(this) {
     auto* layout = new wxBoxSizer(wxVERTICAL);
     summary_ = new wxStaticText(this, wxID_ANY, wxEmptyString);
     layout->Add(summary_, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
@@ -554,7 +556,12 @@ void BackupManagerDialog::RefreshList(int prefer_index) {
         list_->SetSelection(idx);
     }
     const int limit = std::clamp(settings_.max_backups, 1, MaxBackupLimit);
-    summary_->SetLabel(wxString::Format(wxS("云端共 %zu 份备份（本机时间，最新在前；保留上限：%d 份）"), names_.size(), limit));
+    const std::string local_time = local_modified_unix_ ? FormatUnixSecondsLocal(*local_modified_unix_) : std::string{};
+    const wxString local_meta = local_time.empty()
+        ? wxString::Format(wxS("本地配置：格式 v%d · 尚未保存"), local_schema_version_)
+        : wxString::Format(wxS("本地配置：格式 v%d · 最后修改 %s"), local_schema_version_, wxString::FromUTF8(local_time));
+    summary_->SetLabel(wxString::Format(wxS("云端共 %zu 份备份（本机时间，最新在前；保留上限：%d 份）\n%s"),
+        names_.size(), limit, local_meta));
     UpdateButtons();
 }
 void BackupManagerDialog::UpdateButtons() {
@@ -619,20 +626,63 @@ void BackupManagerDialog::CancelOrClose() {
     status_->SetLabel(wxS("正在取消删除，请稍候…"));
 }
 
-RestoreConfirmDialog::RestoreConfirmDialog(wxWindow* parent, const std::string& backup_name, const Vault& local, const Vault& backup)
+RestoreConfirmDialog::RestoreConfirmDialog(wxWindow* parent, const std::string& backup_name, const Vault& local, const Vault& backup,
+    std::optional<std::int64_t> local_modified_unix)
     : wxDialog(parent, wxID_ANY, wxS("确认恢复 — 本地与备份差异对比"), wxDefaultPosition, wxDefaultSize, wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER) {
     const auto diff = CompareVaultsForRestore(local, backup);
     const auto labels = BackupLabels({backup_name});
-    const auto display_time = labels.empty() ? backup_name : labels.front();
+    const auto backup_time_str = labels.empty() ? backup_name : labels.front();
+    const auto backup_unix = BackupTimestampUnixSeconds(backup_name);
+    const std::string local_time_str = local_modified_unix ? FormatUnixSecondsLocal(*local_modified_unix) : std::string{};
 
     auto* layout = new wxBoxSizer(wxVERTICAL);
 
-    auto* header = new wxStaticText(this, wxID_ANY,
-        wxString::Format(wxS("目标备份：%s    （%s）"), wxString::FromUTF8(display_time), wxString::FromUTF8(backup_name)));
-    wxFont header_font = header->GetFont();
-    header_font.MakeBold();
-    header->SetFont(header_font);
-    layout->Add(header, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
+    auto* meta_panel = new wxPanel(this, wxID_ANY, wxDefaultPosition, wxDefaultSize, wxBORDER_SIMPLE);
+    meta_panel->SetBackgroundColour(wxColour(248, 250, 252));
+    auto* meta_sizer = new wxBoxSizer(wxVERTICAL);
+
+    auto* local_row = new wxStaticText(meta_panel, wxID_ANY,
+        wxString::Format(wxS("当前本地：配置格式 v%d · 程序 v%s · 最后修改 %s（%zu 会话 / %zu 凭据 / %zu 快捷命令）"),
+            local.schema_version,
+            wxString::FromUTF8(AppVersion()),
+            local_time_str.empty() ? wxString(wxS("尚未保存")) : wxString::FromUTF8(local_time_str),
+            local.sessions.size(), local.credentials.size(), local.quick_commands.size()));
+    auto* remote_row = new wxStaticText(meta_panel, wxID_ANY,
+        wxString::Format(wxS("云端备份：配置格式 v%d · 备份时间 %s（%zu 会话 / %zu 凭据 / %zu 快捷命令）"),
+            backup.schema_version,
+            wxString::FromUTF8(backup_time_str),
+            backup.sessions.size(), backup.credentials.size(), backup.quick_commands.size()));
+    wxFont bold_font = local_row->GetFont();
+    bold_font.MakeBold();
+    remote_row->SetFont(bold_font);
+    meta_sizer->Add(local_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 10);
+    meta_sizer->Add(remote_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 6);
+
+    if (local_modified_unix && backup_unix) {
+        const auto delta = *backup_unix - *local_modified_unix;
+        wxString time_cmp;
+        wxColour cmp_color = theme::TextSecondary();
+        if (delta < -1) {
+            time_cmp = wxString::Format(wxS("时间对比：该云端备份比当前本地更旧（早了 %s），确认恢复将回退本地数据！"),
+                wxString::FromUTF8(FormatRelativeTimeDelta(-delta)));
+            cmp_color = wxColour(0xB9, 0x1C, 0x1C);
+        } else if (delta > 1) {
+            time_cmp = wxString::Format(wxS("时间对比：该云端备份比当前本地更新（新了 %s）。"),
+                wxString::FromUTF8(FormatRelativeTimeDelta(delta)));
+            cmp_color = wxColour(0x04, 0x78, 0x57);
+        } else {
+            time_cmp = wxS("时间对比：云端备份时间与本地修改时间一致。");
+        }
+        auto* cmp_row = new wxStaticText(meta_panel, wxID_ANY, time_cmp);
+        cmp_row->SetForegroundColour(cmp_color);
+        meta_sizer->Add(cmp_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 10);
+    } else {
+        auto* file_row = new wxStaticText(meta_panel, wxID_ANY, wxS("备份文件：") + wxString::FromUTF8(backup_name));
+        file_row->SetForegroundColour(theme::TextSecondary());
+        meta_sizer->Add(file_row, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP | wxBOTTOM, 10);
+    }
+    meta_panel->SetSizer(meta_sizer);
+    layout->Add(meta_panel, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 16);
 
     const std::size_t total_removed = diff.sessions.removed.size() + diff.credentials.removed.size() + diff.quick_commands.removed.size();
     const std::size_t total_added = diff.sessions.added.size() + diff.credentials.added.size() + diff.quick_commands.added.size();
@@ -641,7 +691,7 @@ RestoreConfirmDialog::RestoreConfirmDialog(wxWindow* parent, const std::string& 
     wxString summary_text;
     wxColour summary_color = theme::TextPrimary();
     if (!diff.HasChanges()) {
-        summary_text = wxS("该备份与当前本地数据完全一致，无需覆盖（恢复不会改变任何会话、凭据或快捷命令）。");
+        summary_text = wxS("内容对比：该备份与当前本地数据完全一致，无需覆盖（恢复不会改变任何会话、凭据或快捷命令）。");
         summary_color = wxColour(0x04, 0x78, 0x57);
     } else if (total_removed > 0) {
         summary_text = wxString::Format(
@@ -657,18 +707,18 @@ RestoreConfirmDialog::RestoreConfirmDialog(wxWindow* parent, const std::string& 
     }
     auto* summary = new wxStaticText(this, wxID_ANY, summary_text);
     summary->SetForegroundColour(summary_color);
-    summary->Wrap(FromDIP(600));
+    summary->Wrap(FromDIP(620));
     layout->Add(summary, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
 
     auto* report = new wxTextCtrl(this, wxID_ANY, wxString::FromUTF8(FormatRestoreDiffReport(diff, 30)),
-        wxDefaultPosition, FromDIP(wxSize(620, 270)), wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP | wxHSCROLL);
+        wxDefaultPosition, FromDIP(wxSize(640, 250)), wxTE_MULTILINE | wxTE_READONLY | wxTE_DONTWRAP | wxHSCROLL);
     report->SetFont(wxFont(wxFontInfo(9).FaceName("Microsoft YaHei UI")));
     layout->Add(report, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
 
     auto* note = new wxStaticText(this, wxID_ANY,
         wxS("安全说明：确认恢复前会自动保存一份本机备份副本（config/vault.before-restore.*.json）。\n本机主机指纹、WebDAV 设置、MCP 监听地址以及已打开的连接均保持不变；上方对比不展示任何明文密码或私钥。"));
     note->SetForegroundColour(theme::TextSecondary());
-    note->Wrap(FromDIP(600));
+    note->Wrap(FromDIP(620));
     layout->Add(note, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 12);
 
     auto* buttons = new wxBoxSizer(wxHORIZONTAL);
@@ -681,7 +731,7 @@ RestoreConfirmDialog::RestoreConfirmDialog(wxWindow* parent, const std::string& 
     layout->Add(buttons, 0, wxEXPAND | wxALL, 16);
 
     SetSizerAndFit(layout);
-    SetMinSize(FromDIP(wxSize(660, 440)));
+    SetMinSize(FromDIP(wxSize(680, 490)));
     cancel_btn->SetFocus();
 }
 

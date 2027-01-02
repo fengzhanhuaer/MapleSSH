@@ -46,6 +46,18 @@ Storage::Storage(std::filesystem::path directory) : directory_(std::move(directo
 bool Storage::Exists() const {
     return std::filesystem::exists(directory_ / "vault.json") || std::filesystem::exists(directory_ / "vault.msv");
 }
+std::optional<std::int64_t> Storage::LastModifiedUnixSeconds() const {
+    const auto path = directory_ / "vault.json";
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) return std::nullopt;
+    ULARGE_INTEGER uli{};
+    uli.LowPart = data.ftLastWriteTime.dwLowDateTime;
+    uli.HighPart = data.ftLastWriteTime.dwHighDateTime;
+    constexpr std::uint64_t FileTimeUnixEpoch = 116444736000000000ULL;
+    constexpr std::uint64_t FileTimeTicksPerSecond = 10000000ULL;
+    if (uli.QuadPart < FileTimeUnixEpoch) return std::nullopt;
+    return static_cast<std::int64_t>((uli.QuadPart - FileTimeUnixEpoch) / FileTimeTicksPerSecond);
+}
 Vault Storage::Load() const {
     if (!std::filesystem::exists(directory_ / "vault.json") && std::filesystem::exists(directory_ / "vault.msv"))
         throw std::runtime_error("检测到旧版加密配置 vault.msv，已保留原文件。请先使用旧版读取并迁移资料，再使用免主密码版本。");

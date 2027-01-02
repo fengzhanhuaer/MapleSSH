@@ -9,6 +9,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 namespace maple {
 class QuickCommandDialog : public wxDialog {
@@ -101,7 +102,8 @@ private:
 };
 class BackupManagerDialog : public wxDialog {
 public:
-    BackupManagerDialog(wxWindow* parent, WebDavSettings settings, std::vector<std::string> names);
+    BackupManagerDialog(wxWindow* parent, WebDavSettings settings, std::vector<std::string> names,
+        std::optional<std::int64_t> local_modified_unix = std::nullopt, int local_schema_version = 3);
     ~BackupManagerDialog() override;
     std::string SelectedBackup() const { return selected_; }
 private:
@@ -111,6 +113,8 @@ private:
     };
     WebDavSettings settings_;
     std::vector<std::string> names_;
+    std::optional<std::int64_t> local_modified_unix_;
+    int local_schema_version_ = 3;
     std::string selected_;
     wxStaticText* summary_ = nullptr;
     wxListBox* list_ = nullptr;
@@ -131,7 +135,8 @@ private:
 };
 class RestoreConfirmDialog : public wxDialog {
 public:
-    RestoreConfirmDialog(wxWindow* parent, const std::string& backup_name, const Vault& local, const Vault& backup);
+    RestoreConfirmDialog(wxWindow* parent, const std::string& backup_name, const Vault& local, const Vault& backup,
+        std::optional<std::int64_t> local_modified_unix = std::nullopt);
 };
 class McpSettingsDialog : public wxDialog {
 public:

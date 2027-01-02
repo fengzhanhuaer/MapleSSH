@@ -38,6 +38,10 @@ int main() {
             Require(BackupLabels({invalid}).front() == invalid, "unrecognized backup filename hidden or misdated");
         }
         Require(BackupLabels({}).empty(), "empty backup list changed");
+        const auto parsed_ts = BackupTimestampUnixSeconds(backup);
+        Require(parsed_ts.has_value() && FormatUnixSecondsLocal(*parsed_ts) == labels.front(), "backup unix timestamp roundtrip mismatch");
+        Require(!BackupTimestampUnixSeconds("maplessh-legacy.msb").has_value(), "invalid backup name returned timestamp");
+        Require(FormatRelativeTimeDelta(45) == "45 秒" && FormatRelativeTimeDelta(3660) == "1 小时 1 分钟" && FormatRelativeTimeDelta(90000) == "1 天 1 小时", "relative time delta format mismatch");
         WebDavSettings settings{"https://example.test/dav/", "user", "password", "MapleSSH"};
         auto endpoint = ParseEndpoint(settings);
         Require(endpoint.secure && endpoint.port == 443, "HTTPS endpoint invalid");

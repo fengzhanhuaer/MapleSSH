@@ -43,6 +43,7 @@ int main(int argc, char** argv) {
             vault.webdav = {"https://example.test/dav/", "webdav-user", "webdav-secret", "MapleSSH", 25};
             vault.mcp = {"0.0.0.0", 19001};
             const auto restored = ParseVault(SerializeVault(vault));
+            Require(restored.schema_version == 3, "vault schema_version lost");
             Require(restored.sessions.at(0).name == "开发板", "unicode session name lost");
             Require(restored.sessions.at(0).port == 35520, "port lost");
             Require(restored.webdav.password == "webdav-secret", "local credential lost");

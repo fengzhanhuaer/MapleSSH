@@ -57,6 +57,7 @@ struct QuickCommand {
     std::string command;
 };
 struct Vault {
+    int schema_version = 3;
     std::vector<Session> sessions;
     std::vector<Credential> credentials;
     WebDavSettings webdav;

@@ -5,8 +5,11 @@
 #include <winhttp.h>
 #include <nlohmann/json.hpp>
 #include <array>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <atomic>
 #include <chrono>
@@ -43,8 +46,15 @@ int main() {
             if (arguments.value("job_id", "") == "large") return Json{{"state", "succeeded"}, {"payload", std::string(400000, 'x')}}.dump();
             return Json{{"tool", tool}, {"arguments", arguments}, {"job_id", "test-job"}, {"state", tool == "upload_file" || tool == "download_file" ? "awaiting_approval" : "running"}}.dump();
         };
-        McpServer server(callbacks); server.Start(0);
-        auto response = Post(server.Port(), {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}, {"params", {{"protocolVersion", "2025-11-25"}}}});
+        McpServer server(callbacks);
+        const auto log_path = std::filesystem::temp_directory_path() / "maplessh-mcp-test.log";
+        std::error_code ec;
+        std::filesystem::remove(log_path, ec);
+        server.SetLogPath(log_path);
+        server.Start(0);
+        auto response = Post(server.Port(), {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}, {"params", {{"protocolVersion", "2025-03-26"}}}});
+        Require(response.status == 200 && Json::parse(response.body).at("result").at("protocolVersion") == "2025-03-26", "MCP protocol version negotiation failed");
+        response = Post(server.Port(), {{"jsonrpc", "2.0"}, {"id", 1}, {"method", "initialize"}, {"params", {{"protocolVersion", "2025-11-25"}}}});
         Require(response.status == 200 && Json::parse(response.body).at("result").contains("serverInfo"), "MCP initialize failed");
         response = Post(server.Port(), {{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}});
         Require(response.status == 202 && response.body.empty(), "MCP notification failed");
@@ -79,8 +89,58 @@ int main() {
         sockaddr_in address{}; address.sin_family = AF_INET; address.sin_port = htons(server.Port()); address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         Require(connect(idle, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0, "idle MCP connection failed");
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+        // Verify an idle open socket does NOT block concurrent requests
+        response = Post(server.Port(), {{"jsonrpc", "2.0"}, {"id", 40}, {"method", "ping"}});
+        Require(response.status == 200, "idle client blocked concurrent MCP request");
+
+        // Verify HTTP/1.1 Keep-Alive + Transfer-Encoding: chunked + DELETE /mcp on one TCP socket
+        {
+            const SOCKET ka = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            Require(connect(ka, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0, "keep-alive connect failed");
+            auto send_raw = [&](const std::string& data) {
+                Require(send(ka, data.data(), static_cast<int>(data.size()), 0) == static_cast<int>(data.size()), "raw send failed");
+            };
+            auto recv_http_one = [&]() {
+                std::string buf;
+                std::array<char, 4096> tmp{};
+                for (;;) {
+                    const int n = recv(ka, tmp.data(), static_cast<int>(tmp.size()), 0);
+                    Require(n > 0, "keep-alive recv failed");
+                    buf.append(tmp.data(), static_cast<std::size_t>(n));
+                    const auto hend = buf.find("\r\n\r\n");
+                    if (hend != std::string::npos) {
+                        std::size_t cl = 0;
+                        const auto clpos = buf.find("Content-Length: ");
+                        if (clpos != std::string::npos && clpos < hend) cl = std::stoull(buf.substr(clpos + 16));
+                        if (buf.size() >= hend + 4 + cl) return buf;
+                    }
+                }
+            };
+            const std::string ping_body = R"({"jsonrpc":"2.0","id":41,"method":"ping"})";
+            std::ostringstream req1;
+            req1 << "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+                 << std::hex << ping_body.size() << "\r\n" << ping_body << "\r\n0\r\n\r\n";
+            send_raw(req1.str());
+            const auto resp1 = recv_http_one();
+            Require(resp1.find("200 OK") != std::string::npos && resp1.find("keep-alive") != std::string::npos && resp1.find("\"id\":41") != std::string::npos, "chunked keep-alive request 1 failed");
+
+            const std::string req2 = "DELETE /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            send_raw(req2);
+            const auto resp2 = recv_http_one();
+            Require(resp2.find("204 No Content") != std::string::npos, "DELETE /mcp on same keep-alive socket failed");
+            closesocket(ka);
+        }
+
         const auto started = std::chrono::steady_clock::now(); server.Stop(); closesocket(idle);
         Require(std::chrono::steady_clock::now() - started < std::chrono::seconds(2), "MCP stop blocked on idle client");
+        {
+            std::ifstream log_in(log_path, std::ios::binary);
+            std::ostringstream log_buf; log_buf << log_in.rdbuf();
+            const auto log_text = log_buf.str();
+            Require(log_text.find("START ") != std::string::npos && log_text.find("rpc=ping") != std::string::npos && log_text.find("STOP") != std::string::npos, "MCP runtime log missing entries");
+        }
+        std::filesystem::remove(log_path, ec);
         server.Start("127.0.0.1", 0);
         Require(server.Host() == "127.0.0.1" && server.Port() != 0 && server.EndpointUrl() == ("http://127.0.0.1:" + std::to_string(server.Port()) + "/mcp"), "MCP custom bind endpoint mismatch");
         response = Post(server.Port(), {{"jsonrpc", "2.0"}, {"id", 5}, {"method", "ping"}});
